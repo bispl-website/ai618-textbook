@@ -475,10 +475,47 @@ const KINDS = {
 };
 const KIND_RE = Object.keys(KINDS).join("|");
 
+// YAML metadata blocks after the front matter (2026-11-29). Pandoc, and so
+// Quarto, reads one anywhere in a note: a `---` line after a blank line, YAML
+// that is a mapping, then `---` or `...`. A note that keeps its `references:`
+// at the end that way rendered them here as text, and its citations as
+// missing, while the server resolved every one. Fenced code is left alone.
+function laterMeta(body){
+  const lines = body.split("\n"), keep = [], meta = {};
+  let fence = null;
+  for (let i = 0; i < lines.length; i++){
+    const l = lines[i], f = /^(`{3,}|~{3,})/.exec(l.trim());
+    if (fence){ if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; keep.push(l); continue; }
+    if (f){ fence = f[1]; keep.push(l); continue; }
+    if (l === "---" && (i === 0 || !lines[i - 1].trim()) && i + 1 < lines.length && lines[i + 1].trim()){
+      let j = i + 1;
+      while (j < lines.length && lines[j] !== "---" && lines[j] !== "...") j++;
+      if (j < lines.length && /^[A-Za-z_][\w-]*\s*:/.test(lines[i + 1])){
+        let y = null;
+        try { y = jsyaml.load(lines.slice(i + 1, j).join("\n")); } catch (e) {}
+        if (y && typeof y === "object" && !Array.isArray(y)){
+          for (const [k, v] of Object.entries(y)){
+            if (k === "references" && Array.isArray(v)) meta.references = (meta.references || []).concat(v);
+            else if (!(k in meta)) meta[k] = v;
+          }
+          i = j; continue;
+        }
+      }
+    }
+    keep.push(l);
+  }
+  return [keep.join("\n"), meta];
+}
 function render(text){
   text = text.replace(/\r\n?/g, "\n");
-  const [fm, fmLines] = splitFrontmatter(text);
+  const [fm0, fmLines] = splitFrontmatter(text);
   let s = text.split("\n").slice(fmLines).join("\n");
+  // later metadata blocks join the front matter (its own fields come first),
+  // and the {#refs} placeholder goes: the list is drawn at the end below
+  const [s1, later] = laterMeta(s);
+  s = s1.replace(/^::: *\{#refs\}[ \t]*(?:\n[ \t]*)*\n:::+[ \t]*$/gm, "").replace(/^::: *\{#refs\} *:::[ \t]*$/gm, "");
+  const fm = fm0 || Object.keys(later).length ? Object.assign({}, later, fm0 || {}) : null;
+  if (fm && later.references) fm.references = [...((fm0 && fm0.references) || []), ...later.references];
 
   const blocks = [], inlines = [];
   const blk = h => `QZBLK${blocks.push(h) - 1}ZQ`;
@@ -615,13 +652,19 @@ function render(text){
   const declared = fm && fm.bibliography ? String(fm.bibliography) : "";
   const bibUnread = !!declared && declared !== "[]" && bibEntries.size === 0;
   const cited = [], missing = new Set();
-  html = html.replace(/\[(@[\w:.+-]+(?:[;,]\s*@[\w:.+-]+)*)\]/g, (m, inner) => {
-    const keys = inner.split(/[;,]/).map(k => k.trim().replace(/^@/, ""));
-    return "[" + keys.map(k => {
-      if (!bib.has(k)){ missing.add(k); return `<span class="citebad">?${esc(k)}</span>`; }
-      let n = cited.indexOf(k); if (n < 0) n = cited.push(k) - 1;
-      return `<a class="cite" href="#bib-${esc(k)}">${n + 1}</a>`;
-    }).join(", ") + "]";
+  // A bracketed citation, with or without locators and prefixes, as Pandoc
+  // reads them: [@a], [@a; @b], [@a, Section 2], [see @a, Lemma 2.3; @b]
+  // (2026-11-29: only the bare form was checked, so a note citing with
+  // locators had its keys neither checked nor listed).
+  const one = k => {
+    if (!bib.has(k)){ missing.add(k); return `<span class="citebad">?${esc(k)}</span>`; }
+    let n = cited.indexOf(k); if (n < 0) n = cited.push(k) - 1;
+    return `<a class="cite" href="#bib-${esc(k)}">${n + 1}</a>`;
+  };
+  html = html.replace(/\[((?:[^\[\]<>]*?[\s;(])?-?@\w[^\[\]<>]*)\]/g, (m, inner) => {
+    if (!/(?:^|[\s;(-])-?@\w/.test(inner)) return m;
+    return "[" + inner.split(";").map(part =>
+      part.replace(/(^|[\s(])-?@(\w(?:[\w:.+-]*\w)?)/, (mm, pre, k) => pre + one(k))).join(";") + "]";
   });
 
   if (cited.length){

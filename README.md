@@ -3,8 +3,9 @@
 An open textbook built from the scribe notes of **KAIST AI618**. One Quarto
 source, rendered to [HTML](https://bispl-website.github.io/ai618-textbook/) and PDF.
 
-Licensed **CC BY 4.0** — share and adapt, including commercially, with
-attribution.
+Licensed **CC BY-NC-SA 4.0** — share and adapt for non-commercial purposes, with
+attribution, under the same licence. Editions published before 30 November 2026
+were released under CC BY 4.0, and copies of them keep that licence.
 
 ## Where the chapters come from
 

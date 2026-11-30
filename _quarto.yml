@@ -15,7 +15,7 @@ book:
   subtitle: "Lecture notes from KAIST AI618"
   author: "The students of AI618, edited by Jong Chul Ye"
   date: today
-  license: "CC BY 4.0"
+  license: "CC BY-NC-SA 4.0"
   repo-url: https://github.com/bispl-website/ai618-textbook
   repo-actions: [edit, issue]
   downloads: [pdf]

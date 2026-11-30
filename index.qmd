@@ -99,6 +99,10 @@ say why it is wrong --- that is more useful than a patch.
 
 ## License
 
-Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). You
-may share and adapt this material, including commercially, with attribution.
-The students who wrote these notes are credited in each chapter.
+Licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+You may share and adapt this material for non-commercial purposes, with
+attribution, under the same licence. The students who wrote these notes keep
+their copyright and are credited in each chapter. Third-party figures and icons
+are credited in their captions and keep their own licences. Editions published
+before 30 November 2026 were released under CC BY 4.0, and copies of them keep
+that licence.

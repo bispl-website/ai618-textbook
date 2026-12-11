@@ -1,10 +1,887 @@
 ---
-title: "Probability Paths and the Kolmogorov Equation"
+title: "Discrete Diffusion I: Markov Chains on Tokens and D3PM"
 ---
 
+
+<!--
+Lecture 17 of AI618 (2026-11-17), taught from `Part 7 - Discrete
+Diffusion_v10.pptx` slides 1-20.
+
+Built on the scribe note of Jian Kim, with the materials from Wonseok Oh and
+Dong Kyu Shin.
+
+Written at stage 5 on 2026-12-12 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+## Overview {#sec-ch18-overview}
+
+Every diffusion model of the previous parts lived in $\mathbb{R}^d$. The noise was Gaussian, and the reverse process needed a gradient, the score $\nabla\log p_t$. A sentence is a list of symbols from a finite vocabulary. There is nothing like "a small amount of Gaussian noise" between the words *cat* and *dog*, and a function on a finite set has no gradient. This lecture (Part 7 of the course deck, slides 1--20 [@lecture-slides-discrete]) asks what is left of diffusion when the state space is finite, and gives one of the earliest complete answers, **D3PM** (*Discrete Denoising Diffusion Probabilistic Models*) of @austin2021.
+
+The motivation comes from autoregressive language models: they generate one token after the other and reason in one direction, and a diffusion model would generate in parallel and in both directions. The construction rests on one observation. The *derivation* of DDPM does not need the Gaussian. It needs a **Markov chain**: a fixed forward chain that forgets the data, a posterior $q(x_{t-1}\mid x_t,x_0)$ in closed form, and a learned reverse chain trained by matching that posterior. Markov chains exist on every finite set, where a transition kernel is just a matrix whose rows sum to one. Replace the Gaussian kernel by such a matrix $Q_t$, and every step of the DDPM derivation has a discrete counterpart. With the **absorbing** choice of $Q_t$ --- each token is replaced by a special symbol [MASK] at a random time and stays masked --- the counterpart becomes remarkably simple: the training loss is a BERT-style masked-language-model loss with weight $1/t$, and sampling is "start from all [MASK] and reveal tokens little by little". The last part of the lecture asks what is nevertheless lost by giving up the Gaussian.
+
+The sections follow the slides in order, and the discussion that closed the lecture is @sec-ch18-discussion. A short program (@sec-experiment) and exercises with solutions (@sec-exercises) are added to support the reader.
+
 ::: {.callout-note}
-## Not yet written
-Lecture 17 of AI618, given 2026-11-17. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
+**Scope.** The syllabus entry for this date is *Probability Paths and the Kolmogorov Equation*. The lecture given on 17 November 2026 was the first one on discrete diffusion, and this note records it, following the rule of the lecture page that where the topic list and the lecture disagree, the lecture is what counts. Slides 18 and 19 were only shown in passing; the last quarter of an hour was an open discussion.
 :::
+
+## Notation {#sec-ch18-notation}
+
+The notation is that of the slides, and every section names the slides it writes up; slide numbers always mean the Part 7 deck. One convention matters most: **distributions over states are row vectors, and a step multiplies from the right**, $p_{t}=p_{t-1}Q_t$. One-hot states $x$ are row vectors as well; $\mathbf 1$, $e_m$ and $r$ below are column vectors, so $\mathbf 1 r^\top$ is a matrix all of whose rows equal $r^\top$. @tbl-ch18-notation lists the symbols.
+
+| Symbol | Meaning |
+|---|---|
+| $T$ | number of diffusion steps (in @sec-markov only: a transition matrix) |
+| $N$ | length of the sequence |
+| $K$ | number of states of one token; for the absorbing kernel [MASK] is one of them |
+| $m$ (or $M$) | the [MASK] state; $e_m$ its one-hot column vector |
+| $x_t$ | state of **one** token at time $t$, written as a one-hot row vector of length $K$ |
+| $\mathbf x_t=(x_t^1,\dots,x_t^N)$ | the whole sequence of $N$ tokens at time $t$; superscripts are positions |
+| $[Q_t]_{ij}=q(x_t=j\mid x_{t-1}=i)$ | one-step transition matrix, rows sum to one |
+| $\bar Q_t=Q_1Q_2\cdots Q_t$, $\bar Q_0=I$ | $t$-step transition matrix |
+| $\mathrm{Cat}(x;p)$ | the categorical law: draw the state $j$ with probability $p_j$ |
+| $\beta_t\in[0,1]$ | corruption probability at step $t$ |
+| $\bar\alpha_t=\prod_{s\le t}(1-\beta_s)$, $\bar\alpha_0=1$ | probability of never having been corrupted up to $t$ |
+| $r$ | prior of a "keep or redraw" kernel: $\mathbf 1/K$ (uniform) or $e_m$ (absorbing) |
+| $\tau$, $\tau^i$ | masking time of a token (at position $i$), $\tau=\min\{t: x_t=m\}$, absorbing kernel |
+| $w_t=\beta_t\bar\alpha_{t-1}/(1-\bar\alpha_t)$ | $P(\tau=t\mid\tau\le t)$, "masked just now" |
+| $\tilde p_\theta(\tilde x_0\mid \mathbf x_t)$ | the network: a distribution over the **clean** token |
+| $p_\theta(x_{t-1}\mid\mathbf x_t)$ | the reverse transition built from it |
+| $L_{\mathrm{vb}}(\mathbf x_0)$, $L_{\mathrm{vb}}$, $L_\lambda$ | bound for one sequence, its data average, hybrid loss with weight $\lambda$ |
+| $\odot$ | elementwise product |
+| $H$, $D_{\mathrm{KL}}$, $\mathrm{TV}$ | entropy, KL divergence, total variation $\frac12\sum_j\lvert p_j-p'_j\rvert$; logarithms are natural |
+
+: Notation of this note. {#tbl-ch18-notation}
+
+## Why discrete diffusion {#sec-ch18-why}
+
+### Where we are in the course
+
+The previous lectures treated flow models and their distillation. Discrete diffusion is the next-to-last topic of the course (slide 3: discrete flow matching, diffusion language models, diffusion duality, LLaDA and MMaDA). It comes before alignment with reinforcement learning, because discrete models will be aligned too. @tbl-outline lists the parts of the deck (slide 2); this lecture is Part I.
+
+| Part | Content |
+|:-----|:--------------------------------------------------------------------|
+| **I** | **discrete-time diffusion: Markov chains on tokens, transition matrices, D3PM** |
+| II | continuous time and score entropy: CTMC, concrete score, SEDD |
+| III | masked diffusion models: MD4, MDLM |
+| IV | discrete flow matching |
+| V | sampling and few-step generation |
+| VI | diffusion language models at scale: LLaDA, block diffusion |
+| VII | learning the generation order |
+| VIII | multi-token prediction and drafting |
+
+: Outline of the Part 7 deck (slide 2, abridged). {#tbl-outline}
+
+### Autoregressive language models
+
+A language model is a distribution over sequences $\mathbf x=(x^1,\dots,x^N)$. The models in daily use factorize it from left to right (slide 4),
+
+$$
+p_\theta(\mathbf x)=\prod_{i=1}^{N}p_\theta\big(x^i\mid x^1,\dots,x^{i-1}\big).
+$$ {#eq-ar}
+
+Given the prefix "Once upon", the network outputs a distribution for the next token; a token, "a", is drawn and appended; the longer prefix "Once upon a" is fed back; the next draw is "time", and so on. Next-token prediction is both how the model is pretrained and how it is used. @eq-ar is the chain rule, exact for any distribution. What is a *choice* is the order, and the choice has two consequences (slide 5).
+
+**Generation is slow.** The factor for $x^i$ needs the sampled values of all earlier tokens, so $N$ tokens require $N$ network calls that cannot be run in parallel.
+
+How slow is it really? The lecture added a caveat that is easy to miss. In an actual implementation, a causal Transformer stores the keys and values of the tokens it has already processed (*KV caching*). Each new call then processes one new token only, and autoregressive inference becomes very competitive. A diffusion language model changes several positions per step and attends in both directions, so caching is very difficult to use and part of its advantage is lost. The aim is therefore less to *replace* autoregressive models than to *complement* them with parallel decoding. Parts VI and VIII of the deck (block diffusion; drafting and multi-token prediction) combine the two.
+
+**The model is one-directional.** The network is only ever trained to answer "what comes next?". It learns $p(\text{right}\mid\text{left})$ and is never asked for $p(\text{left}\mid\text{right})$. The joint distribution determines the second as well, by Bayes' rule, but evaluating it would require a sum over all possible left contexts, which nobody performs at inference time. The lecture's illustration is the **reversal curse** [@berglund2024]: GPT-4 answers "Who is Tom Cruise's mother?" correctly (Mary Lee Pfeiffer), but asked "Who is Mary Lee Pfeiffer's son?" it fails to retrieve Tom Cruise.
+
+### What a diffusion model would offer, and what is missing
+
+A diffusion model starts from noise and refines *all* coordinates at once. For text this would mean that every position is generated with context from both sides, in a number of network calls that is not tied to $N$. Architecturally it is the difference between causal attention and the bidirectional self-attention of, for example, the multimodal diffusion Transformer MMDiT [@esser2024sd3]. @fig-ar contrasts the two regimes.
+
+![Two ways to continue the prompt of slide 4. Left: an autoregressive model fills one position per network call, always the next one. Right: the masked diffusion model built in this lecture starts with all remaining positions masked (M) and may reveal any of them, several per call, each seeing context on both sides. Orange marks the tokens produced by the current call. Schematic; the reveal order on the right is random.](figures/lec17/jiankimr-ar-vs-diffusion.png){#fig-ar width=98%}
+
+But two ingredients of the continuous construction have no meaning on a finite set (slide 6):
+
+* **How do we "noise" a sample?** Images are discretized too, but their $256$ levels are ordered and finely spaced, so we could describe everything in the continuous domain. Tokens are labels. Adding $0.1$ to the index of *cat* is meaningless, and the order of the vocabulary is arbitrary.
+* **Does a score function even exist?** The score is $\nabla_x\log p(x)$. A function on a finite set cannot be differentiated. (Its replacement, a *ratio* of probabilities $p(y)/p(x)$ known as the concrete score, is the subject of Part II of the deck. D3PM does not need it.)
+
+### What carries over: DDPM was a Markov chain
+
+Recall DDPM [@ho2020] (slide 7). The forward process is $q(x_{1:T}\mid x_0)=\prod_t q(x_t\mid x_{t-1})$, the reverse process is $p_\theta(x_{0:T})=p(x_T)\prod_t p_\theta(x_{t-1}\mid x_t)$, and both arrows of the picture on slide 7 are *transition kernels of Markov chains*. @tbl-ddpm-needs goes through the list of facts that the derivation used.
+
+| DDPM used ... | Is it specific to Gaussians? |
+|---|---|
+| a Markov forward chain $q(x_t\mid x_{t-1})$ | no |
+| a closed form for $q(x_t\mid x_0)$ | only that kernels compose explicitly |
+| a forward chain whose limit is easy to sample and does not depend on $x_0$ | no, it is a property of the chain |
+| Bayes' rule for $q(x_{t-1}\mid x_t,x_0)$ | no |
+| the ELBO as a sum of KL divergences between $q(x_{t-1}\mid x_t,x_0)$ and $p_\theta(x_{t-1}\mid x_t)$ | no |
+
+: What the DDPM derivation really needs. {#tbl-ddpm-needs}
+
+(The reverse process is modelled as a Markov chain as well, which is justified if the step size is infinitely small; in the continuous case its transitions are then Gaussian. For a single discrete token no such limit is needed, because every law on a finite set is categorical. For a *sequence* there is still an approximation: the exact reverse transition couples the positions, and the model will treat them as independent within one step. This is harmless only if the steps are small, as in DDPM; see @sec-sampling.)
+
+Nothing in the right column requires a Gaussian. So the question of slide 7, "how to incorporate a Markov chain in discrete space?", has a direct answer: use the Markov chains that live there.
+
+### Two kinds of discreteness
+
+The word *discrete* is used for two different things, and the lecture separated them carefully. It may refer to the **state** (tokens instead of real vectors) or to the **time** (steps $t=1,\dots,T$ instead of $t\in[0,1]$). The four combinations are in @tbl-twokinds.
+
+| | discrete time: Markov chain | continuous time: differential equation |
+|---|---|---|
+| continuous state | DDPM | score SDE, flow models |
+| discrete state | **D3PM (this lecture, Part I)** | continuous-time Markov chain, SEDD (Part II) |
+
+: Time and state can be discrete independently of each other. {#tbl-twokinds}
+
+D3PM is a **discrete-time discrete diffusion**. Part II keeps the discrete state and makes time continuous, exactly as the stochastic differential equations did for DDPM.
+
+## Markov chains on a finite set {#sec-markov}
+
+### States, transition matrices, and the row-vector rule
+
+::: {#def-ch18-markov}
+## Markov chain and transition matrix
+A sequence $x_0,x_1,\dots$ of random variables with values in $\{1,\dots,K\}$ is a **Markov chain** if $P(x_{t+1}=j\mid x_t=i,x_{t-1},\dots,x_0)=P(x_{t+1}=j\mid x_t=i)$ for all $t$. Its **transition matrix** at step $t$ has the entries $T_{ij}=P(x_{t+1}=j\mid x_t=i)$. It is **row-stochastic**: $T_{ij}\ge0$ and $\sum_jT_{ij}=1$ for every $i$.
+:::
+
+Let $p_t\in\mathbb R^{1\times K}$ be the row vector of probabilities $[p_t]_i=P(x_t=i)$. By the law of total probability,
+
+$$
+[p_{t+1}]_j=\sum_{i}P(x_t=i)\,P(x_{t+1}=j\mid x_t=i)=\sum_i[p_t]_i\,T_{ij}=[p_tT]_j,
+\qquad\text{so}\qquad p_{t+1}=p_tT .
+$$ {#eq-onestep}
+
+Applying this twice gives $p_{t+2}=p_tT\,T$, and in general the $s$-step transition matrix is the product of the one-step matrices in time order (Chapman--Kolmogorov). A one-hot row vector is a distribution too, namely "surely in state $i$", a corner of the probability simplex, and $e_i^\top T$ is the $i$-th row of $T$. This is why the same formula $x_{t-1}Q_t$ will serve both for "the distribution after one step" and for "the row of $Q_t$ selected by the current token".
+
+::: {.callout-warning}
+**Row or column?** Slide 9 writes the distribution as $x_t$ and draws it as a column (here it is called $p_t$, and $x_t$ is kept for the state itself), but the operation is $x_tT$, a row vector times a matrix. Using $Tx^\top$ instead gives $(0.36,0.30,0.38)$ on the example below. This is not even a distribution, because its entries sum to $1.04$. 
+:::
+
+### The weather chain, solved completely
+
+Slide 9 uses the states (Rainy, Cloudy, Sunny) and calls the transition matrix $T$. (In this section only. From @sec-ch18-forward on, $T$ is the number of diffusion steps.) It is
+
+$$
+T=\begin{pmatrix}0.5&0.3&0.2\\0.2&0.4&0.4\\0.1&0.1&0.8\end{pmatrix},\qquad x_0\sim p_0=(0.5,\,0.1,\,0.4).
+$$ {#eq-weather}
+
+If today is rainy, tomorrow is rainy, cloudy or sunny with probability $0.5$, $0.3$, $0.2$; the matrix tabulates the arrows of slide 9, drawn as a graph in @fig-weather-chain.
+
+![The weather chain of slide 9 as a node-and-arrow graph. Each state is a node; each arrow carries the probability of that transition from @eq-weather, and a self-loop is the probability of staying. The matrix tabulates exactly these arrows.](figures/lec17/Wonseok-Oh-markov-chain.png){#fig-weather-chain width=45%}
+
+One step, entry by entry:
+
+$$
+\begin{aligned}
+\text{Rainy: }&0.5\cdot0.5+0.1\cdot0.2+0.4\cdot0.1=0.25+0.02+0.04=0.31,\\
+\text{Cloudy: }&0.5\cdot0.3+0.1\cdot0.4+0.4\cdot0.1=0.15+0.04+0.04=0.23,\\
+\text{Sunny: }&0.5\cdot0.2+0.1\cdot0.4+0.4\cdot0.8=0.10+0.04+0.32=0.46,
+\end{aligned}
+$$
+
+which is the $(0.31,0.23,0.46)$ of the slide. What happens if we keep going? We need the eigenvalues of $T$. Since rows sum to one, $T\mathbf 1=\mathbf 1$ and $\lambda_1=1$. The trace gives $\lambda_2+\lambda_3=1.7-1=0.7$, and the determinant is
+
+$$
+\begin{aligned}
+\lambda_2\lambda_3=\det T&=0.5(0.32-0.04)-0.3(0.16-0.04)+0.2(0.02-0.04)\\
+&=0.140-0.036-0.004=0.100 .
+\end{aligned}
+$$
+
+The roots of $\lambda^2-0.7\lambda+0.1=0$ are $\lambda_2=0.5$ and $\lambda_3=0.2$. The corresponding left eigenvectors ($vT=\lambda v$), found by solving three linear equations each, are $\pi=(0.2,0.2,0.6)$ for $1$, $v_2=(1,1,-2)$ for $0.5$ and $v_3=(1,-2,1)$ for $0.2$. Decomposing the start, $p_0-\pi=(0.3,-0.1,-0.2)=\frac16v_2+\frac2{15}v_3$, so
+
+$$
+p_t=p_0T^t=\underbrace{(0.2,\,0.2,\,0.6)}_{\pi}+\frac16\Big(\frac12\Big)^{t}(1,1,-2)+\frac{2}{15}\Big(\frac15\Big)^{t}(1,-2,1).
+$$ {#eq-weather-closed}
+
+*Check at $t=1$:* $0.2+\frac1{12}+\frac2{75}=0.2+0.0833+0.0267=0.31$. The initial condition enters only through terms that shrink like $2^{-t}$ and $5^{-t}$. After many steps only $\pi$ remains, whatever the start was. @fig-weather shows two different starts merging.
+
+![The weather chain of slide 9. (a) Two different initial distributions, solid and dashed, converge to the same stationary distribution. (b) The total-variation distance to the stationary distribution decays geometrically, parallel to the line for the second eigenvalue 0.5. After ten steps the chain has forgotten its start to within one part in a thousand.](figures/lec17/jiankimr-weather.png){#fig-weather width=95%}
+
+### Forgetting the start
+
+A row vector $\pi$ with $\pi T=\pi$ is called **stationary**. For the weather chain $\pi=(0.2,0.2,0.6)$; for instance the Rainy entry of $\pi T$ is $0.2\cdot0.5+0.2\cdot0.2+0.6\cdot0.1=0.2$. A forward diffusion must do what this chain does: **forget the start and converge to something easy to sample**. Not every chain does: $T=I$ never forgets.
+
+## The D3PM forward process {#sec-ch18-forward}
+
+### One step and many steps
+
+D3PM [@austin2021], from Google Research, is one of the earliest works to extend DDPM directly to discrete states (slides 10--11). The algebra is heavier than in the continuous case, but it is only algebra. The Gaussian kernel is replaced by a transition matrix. For a single token,
+
+$$
+q(x_t\mid x_{t-1})=\mathrm{Cat}\big(x_t;\;p=x_{t-1}Q_t\big),\qquad [Q_t]_{ij}=q(x_t=j\mid x_{t-1}=i).
+$$ {#eq-forward-one}
+
+Since $x_{t-1}$ is one-hot, $x_{t-1}Q_t$ is simply the row of $Q_t$ that belongs to the current token, and $\mathrm{Cat}(x;p)$ just means: sample one token with probabilities $p$ (from $(0.5,0.1,0.4)$: Rainy in half of the draws, and so on). Increasing $t$ plays the role of increasing the noise level. By @eq-onestep used $t$ times, starting from the one-hot $x_0$,
+
+$$
+q(x_t\mid x_0)=\mathrm{Cat}\big(x_t;\;p=x_0\bar Q_t\big),\qquad \bar Q_t=Q_1Q_2\cdots Q_t .
+$$ {#eq-forward-many}
+
+This is the discrete counterpart of $x_t=\sqrt{\bar\alpha_t}\,x_0+\sqrt{1-\bar\alpha_t}\,\epsilon$: the state at any time can be sampled in **one shot**, without simulating the chain. For DDPM it was the stability of Gaussians under composition that gave the closed form; here it is the associativity of matrix multiplication. The order of the factors follows time from left to right, because row vectors are multiplied from the right.
+
+A sequence is corrupted **position by position, independently**,
+
+$$
+q(\mathbf x_t\mid\mathbf x_{t-1})=\prod_{i=1}^Nq(x_t^i\mid x_{t-1}^i),\qquad q(\mathbf x_t\mid\mathbf x_0)=\prod_{i=1}^Nq(x_t^i\mid x_0^i),
+$$ {#eq-factor}
+
+so the astronomically large chain on $K^N$ sequences never appears. All dependencies between tokens are in the data distribution $q(\mathbf x_0)$, none are in the noise. 
+
+### Two axes: what the matrix does and what the network does
+
+This point was stressed several times in the lecture, because it is the usual stumbling block for readers who come from score models. An image is a vector, and the score network maps the noisy vector to a vector of the same size. A sentence *looks* one-dimensional, but every token carries a hidden second dimension, the vocabulary. With $N$ positions and $K$ states the signal is an $N\times K$ matrix whose rows are one-hot (in the title of the D3PM paper, the token "Structured" is a row with $10\,000$ entries, one of which is $1$, if the vocabulary has $10\,000$ words). Denoting this matrix again by $\mathbf x_0$, @eq-forward-many for all positions at once reads $\mathbf x_0\bar Q_t$, the matrix whose $i$-th row is the distribution of $x_t^i$. Two different operations act on the two axes (@fig-axes):
+
+* **$Q_t$ acts along the vocabulary axis.** It is applied to each row separately, it is the same matrix for all positions (in the simplest models, the case here; it can be changed later), and it is **given**. There is no parameter in it. *$Q_t$ is not a neural network.* (The lecturer said that he himself first took it for one.)
+* **The network acts along the sequence axis.** It sees the whole noisy sentence $\mathbf x_t$ and couples the positions through attention. It appears only in the reverse process.
+
+![The two axes of a token sequence. The forward process multiplies every one-hot row by the same known matrix, independently of the other rows; here 0.6 is the probability to survive and 0.4 the probability to be masked. The product is a matrix of probabilities, not yet a token sequence; one state per row has to be drawn from it. Only the network couples the rows.](figures/lec17/jiankimr-two-axes.png){#fig-axes width=98%}
+
+### What a transition matrix must satisfy
+
+Three properties are needed. Every row of $Q_t$ is a probability vector. The rows of $\bar Q_T$ are (nearly) equal, so that $x_T$ no longer depends on $x_0$ and a fixed prior $p(x_T)$ can be used. And $\bar Q_t$ must be cheap: with $K=30\,000$ a dense matrix has $9\times10^8$ entries and cannot be stored for every $t$.
+
+### Three design choices
+
+Slide 11 lists three kernels. They are easiest to understand as three answers to the question *with probability $\beta_t$ a token is corrupted --- what replaces it?* @fig-kernels shows the matrices and what becomes of them after many steps.
+
+**Uniform: a random token.** 
+
+$$
+Q_t^{\mathrm{unif}}=(1-\beta_t)I+\frac{\beta_t}{K}\mathbf 1\mathbf 1^\top .
+$$ {#eq-uniform}
+
+The replacement is uniform over all $K$ tokens and may return the same token, so the probability to remain is $1-\beta_t+\beta_t/K$. See @sohl2015 for binary variables and @hoogeboom2021 for $K$ categories.
+
+**Absorbing: [MASK], forever.** Add one state $m=$ [MASK] and set
+
+$$
+Q_t^{\mathrm{abs}}=(1-\beta_t)I+\beta_t\,\mathbf 1e_m^\top
+=\begin{pmatrix}1-\beta_t&0&0&\beta_t\\0&1-\beta_t&0&\beta_t\\0&0&1-\beta_t&\beta_t\\0&0&0&1\end{pmatrix},
+$$ {#eq-absorbing}
+
+where the matrix is written out for the real tokens $1,2,3$ followed by $m$.
+
+A real token stays with probability $1-\beta_t$ or becomes [MASK] with probability $\beta_t$. The last row is $(0,0,0,1)$: the diagonal entry is $(1-\beta_t)+\beta_t=1$, hence once masked, always masked. One real token never changes into another. This is the easiest kernel and the most widely used one. After many steps every token is [MASK], the "pure noise" prior. The slide calls it "the one that scales"; indeed no matrix has to be stored, and a corrupted token is recognizable as corrupted.
+
+**Nearest-neighbour: a similar token.** When tokens have a notion of distance, move to a close one with higher probability. For ordinal data such as pixel values $1,\dots,K$ the paper uses a discretized Gaussian [@austin2021, App. A.2.3],
+
+$$
+[Q_t]_{ij}=\frac{\exp\!\big(-\frac{4(i-j)^2}{(K-1)^2\beta_t}\big)}{\sum_{n=-(K-1)}^{K-1}\exp\!\big(-\frac{4n^2}{(K-1)^2\beta_t}\big)}\quad(i\ne j),\qquad [Q_t]_{ii}=1-\sum_{j\ne i}[Q_t]_{ij},
+$$ {#eq-nn}
+
+and for text a graph that links words with similar embeddings (App. A.2.4). In @eq-nn the number $\beta_t$ is a width rather than a probability. The matrix in @eq-nn is symmetric with rows summing to one, so the uniform distribution is stationary, as for the uniform kernel.
+
+![The three design choices of slide 11 with the constant rate 0.05, K = 8 tokens (plus M for the absorbing kernel). Each panel shows the t-step matrix; row i is the distribution of the corrupted token when the clean token is i. (In the third row the rate is a width, not a probability.) At t = 1 the diagonal dominates. At t = 100 the clean token is nearly forgotten; the limits differ: uniform for the first and third kernel (in the third the extreme rows still differ by 0.14 in total variation), all mass in the M column for the absorbing kernel. On the way the third kernel spreads to neighbours first, the other two treat all tokens alike.](figures/lec17/jiankimr-kernels.png){#fig-kernels width=78%}
+
+### Closed-form products
+
+::: {#prp-product}
+## Product of "keep or redraw" matrices
+Let $Q_t=(1-\beta_t)I+\beta_t\mathbf 1r^\top$ with a fixed probability vector $r$. Then $\bar Q_t=\bar\alpha_tI+(1-\bar\alpha_t)\mathbf 1r^\top$ with $\bar\alpha_t=\prod_{s\le t}(1-\beta_s)$.
+:::
+
+::: {.proof}
+By induction it is enough to multiply two such matrices. For $a,b\in[0,1]$, using $r^\top\mathbf 1=1$,
+$$
+\begin{aligned}
+&\big(aI+(1-a)\mathbf 1r^\top\big)\big(bI+(1-b)\mathbf 1r^\top\big)\\
+&\quad=abI+a(1-b)\mathbf 1r^\top+(1-a)b\,\mathbf 1r^\top+(1-a)(1-b)\mathbf 1\underbrace{r^\top\mathbf 1}_{=1}r^\top\\
+&\quad=abI+\big[a-ab+b-ab+1-a-b+ab\big]\mathbf 1r^\top\\
+&\quad=abI+(1-ab)\mathbf 1r^\top .
+\end{aligned}
+$$
+Take $a=\bar\alpha_{t-1}$ and $b=1-\beta_t$, so that $ab=\bar\alpha_t$.
+:::
+
+@prp-product covers two of the three choices at once: with $r=\mathbf 1/K$ it is the uniform kernel of @eq-uniform, with $r=e_m$ the absorbing kernel of @eq-absorbing. Multiplying by the one-hot $x_0$ from the left,
+
+$$
+q(x_t\mid x_0)=\mathrm{Cat}\big(x_t;\;\bar\alpha_tx_0+(1-\bar\alpha_t)r^\top\big).
+$$ {#eq-keep-or-redraw}
+
+In words: *with probability $\bar\alpha_t$ the token is still the original, otherwise it is a draw from the prior $r$.* In DDPM, $x_t$ is a scaled original **plus** noise: Gaussian diffusion **blends** signal and noise, discrete diffusion **switches** between them, because two categories cannot be averaged. The influence of the start is exactly $\bar\alpha_t$, so $\bar\alpha_T\approx0$ is precisely the condition for forgetting.
+
+For the nearest-neighbour kernel there is no such formula, and the products are precomputed.
+
+### How a token becomes a mask
+
+Slide 12 follows one token: vocabulary $\{1,2,3\}$ plus [MASK], $x_0=2$ (one-hot $\delta_2$), $\beta_1=0.2$. One step selects the second row of $Q_1$,
+
+$$
+p_1=x_0Q_1=(0,1,0,0)\begin{pmatrix}0.8&0&0&0.2\\0&0.8&0&0.2\\0&0&0.8&0.2\\0&0&0&1\end{pmatrix}=(0,\;0.8,\;0,\;0.2),
+$$
+
+so $x_1=2$ with probability $80\%$ and $x_1=$ [MASK] with probability $20\%$. This differs from the continuous case, where a step outputs an image: here it outputs probabilities, from which the token is sampled. For general $t$ count survival, as in DDPM: to be still alive at time $t$ the token must survive the first step ($1-\beta_1$), the second ($1-\beta_2$), and so on up to $t$. Products of absorbing matrices stay absorbing, so (this is @eq-keep-or-redraw with $r=e_m$)
+
+$$
+p_t=x_0\bar Q_t=(0,\;\bar\alpha_t,\;0,\;1-\bar\alpha_t),\qquad\bar\alpha_t=\prod_{s\le t}(1-\beta_s).
+$$ {#eq-absorb-marginal}
+
+Only **two outcomes** are ever possible: the original token, or the mask. Probability flows in one direction, from the token to [MASK]; the entries for the wrong tokens $1$ and $3$ stay zero for all $t$. The slide chooses the schedule so that $\bar\alpha_T=0.01$, hence $p_T=(0,0.01,0,0.99)$, "almost surely [MASK]". (Slide 12 notes that an earlier version printed $(0,0,0,0.99)$, which does not sum to one; the missing $0.01$ is $\bar\alpha_T$.)
+
+### The masking time
+
+The last statement of slide 12 is that every token is masked independently, at a random time. It is worth making this explicit, because it turns the later algebra into one-line arguments. Let $\tau=\min\{t:x_t=m\}$ be the step at which a token is masked. Since the token is masked once and never recovers,
+
+$$
+x_t=\begin{cases}x_0&t<\tau\\ m&t\ge\tau\end{cases}\qquad
+P(\tau>t)=\bar\alpha_t,\qquad P(\tau=t)=\bar\alpha_{t-1}\beta_t=\bar\alpha_{t-1}-\bar\alpha_t .
+$$ {#eq-tau}
+
+The last equality uses $\bar\alpha_t=\bar\alpha_{t-1}(1-\beta_t)$. The whole trajectory $x_0,\dots,x_T$ of a token is a function of the pair $(x_0,\tau)$, and $\tau$ is independent of $x_0$. For a sequence, the positions have independent masking times $\tau^1,\dots,\tau^N$ with the same law. The noise schedule is nothing but the choice of the distribution of $\tau$; @fig-schedule shows two choices.
+
+![Two schedules for T = 100. (a) Survival probability: linear for the D3PM schedule, geometric for a constant rate 0.045, which reaches 0.01 at t = 100, the value of slide 12. (b) Distribution of the masking time: uniform for D3PM, concentrated on early steps for the constant rate. (c) The posterior weight "masked just now"; for the D3PM schedule it lies exactly on the dotted line 1/t.](figures/lec17/jiankimr-schedule.png){#fig-schedule width=98%}
+
+## The forward posterior {#sec-ch18-posterior}
+
+### Bayes' rule plus the Markov property
+
+The forward chain adds masks; denoising from $x_t$ to $x_{t-1}$ means removing some of them. Suppose we know the clean token $x_0$ and the noisy token $x_t$. What was $x_{t-1}$ (slide 13)? Bayes' rule, conditionally on $x_0$, gives
+
+$$
+q(x_{t-1}\mid x_t,x_0)=\frac{q(x_t\mid x_{t-1},x_0)\,q(x_{t-1}\mid x_0)}{q(x_t\mid x_0)}=\frac{q(x_t\mid x_{t-1})\,q(x_{t-1}\mid x_0)}{q(x_t\mid x_0)},
+$$ {#eq-ch18-bayes}
+
+where the second step is the Markov property: once $x_{t-1}$ is known, $x_0$ carries no further information about $x_t$. All three factors are known, @eq-forward-one and @eq-forward-many. It remains to write them as vectors indexed by the unknown $j=x_{t-1}$.
+
+::: {#thm-posterior}
+## Forward posterior, vector form (slide 13)
+For every pair $(x_0,x_t)$ with $q(x_t\mid x_0)>0$,
+$$
+q(x_{t-1}\mid x_t,x_0)=\mathrm{Cat}\Big(x_{t-1};\;p=\frac{x_tQ_t^\top\odot x_0\bar Q_{t-1}}{x_0\bar Q_tx_t^\top}\Big).
+$$
+:::
+
+::: {.proof}
+Let $x_t=e_b^\top$ and $x_0=e_a^\top$ be one-hot at $b$ and $a$.
+
+*First factor.* As a function of $j$, $q(x_t=b\mid x_{t-1}=j)=[Q_t]_{jb}$ is the $b$-th **column** of $Q_t$. Written as a row vector it is $(Q_te_b)^\top=e_b^\top Q_t^\top=x_tQ_t^\top$.
+
+*Second factor.* $q(x_{t-1}=j\mid x_0=a)=[\bar Q_{t-1}]_{aj}$ is the $a$-th **row** of $\bar Q_{t-1}$, that is $x_0\bar Q_{t-1}$.
+
+*Numerator.* For each $j$ the two numbers are multiplied, which is the elementwise product $\odot$.
+
+*Denominator.* $q(x_t=b\mid x_0=a)=[\bar Q_t]_{ab}=x_0\bar Q_tx_t^\top$, a scalar. It is also the sum of the numerator, $\sum_j[\bar Q_{t-1}]_{aj}[Q_t]_{jb}=[\bar Q_{t-1}Q_t]_{ab}=[\bar Q_t]_{ab}$, so the vector sums to one.
+:::
+
+The transpose has a direct reading: multiplying by $Q_t$ moves one step forward in time, multiplying by $Q_t^\top$ exchanges input and output and looks one step backward. The denominator plays the role of the integral over all intermediate states; here it is the finite sum over $x_{t-1}$. @tbl-posterior summarizes the pieces.
+
+| Piece | As a row vector over $x_{t-1}$ | Meaning |
+|---|---|---|
+| $q(x_t\mid x_{t-1})$ | $x_tQ_t^\top$, a column of $Q_t$ | which states can step **into** $x_t$ |
+| $q(x_{t-1}\mid x_0)$ | $x_0\bar Q_{t-1}$, a row of $\bar Q_{t-1}$ | where $x_0$ is likely to be at $t-1$ |
+| $\odot$, then divide | product, normalized | denominator is the sum of the numerator |
+
+: The three pieces of the posterior, as on slide 13. {#tbl-posterior}
+
+The condition $q(x_t\mid x_0)>0$ is not decoration. For the absorbing kernel, the pair $x_0=2$, $x_t=1$ has probability zero and the formula reads $0/0$. Such pairs never occur in training, but a careless implementation that evaluates the formula for all pairs produces NaNs.
+
+### The absorbing case: two situations
+
+::: {#prp-absorb-posterior}
+## Absorbing posterior (slide 13)
+Let $x_0\ne m$. If $x_t=x_0$ (not masked, possible only if $\bar\alpha_t>0$), then $x_{t-1}=x_0$ with probability one. If $x_t=m$ (possible only if $\bar\alpha_t<1$), then
+$$
+\begin{aligned}
+q(x_{t-1}=x_0\mid x_t=m,x_0)&=\frac{\beta_t\bar\alpha_{t-1}}{1-\bar\alpha_t}=w_t&&\text{(masked just now)},\\
+q(x_{t-1}=m\mid x_t=m,x_0)&=\frac{1-\bar\alpha_{t-1}}{1-\bar\alpha_t}=1-w_t&&\text{(masked earlier)}.
+\end{aligned}
+$$
+:::
+
+In words: $\bar\alpha_{t-1}$ is the probability of being unmasked up to $t-1$, and $\beta_t$ that of being masked at $t$. Since we know that the token *is* masked at $t$, we divide by $1-\bar\alpha_t$. The other entry is one minus this.
+
+::: {.proof}
+*From the matrix formula.* Order the states as (wrong tokens, $x_0$, $m$). The row $x_0\bar Q_{t-1}$ is $(0,\bar\alpha_{t-1},1-\bar\alpha_{t-1})$ by @eq-absorb-marginal. If $x_t=x_0$, the column of $Q_t$ is $(0,1-\beta_t,0)$, the product is $(0,\bar\alpha_{t-1}(1-\beta_t),0)=(0,\bar\alpha_t,0)$, and after division by $q(x_t=x_0\mid x_0)=\bar\alpha_t$ we get $(0,1,0)$. If $x_t=m$, the column of $Q_t$ is $(\beta_t,\beta_t,1)$, the product is $(0,\beta_t\bar\alpha_{t-1},1-\bar\alpha_{t-1})$, and we divide by $q(x_t=m\mid x_0)=1-\bar\alpha_t$. The sum is one because $\beta_t\bar\alpha_{t-1}+1-\bar\alpha_{t-1}=1-\bar\alpha_{t-1}(1-\beta_t)=1-\bar\alpha_t$.
+
+*From the masking time.* Given $x_t=m$ we know exactly that $\tau\le t$. Then $x_{t-1}=x_0$ means $\tau=t$, and $x_{t-1}=m$ means $\tau\le t-1$. By @eq-tau, $P(\tau=t\mid\tau\le t)=(\bar\alpha_{t-1}-\bar\alpha_t)/(1-\bar\alpha_t)=w_t$. Given $x_t=x_0\neq m$, $\tau>t$, hence $x_{t-1}=x_0$.
+:::
+
+The weight $w_t$ is the central quantity of the rest of the lecture. Keep three equivalent forms at hand:
+
+$$
+w_t=\frac{\beta_t\bar\alpha_{t-1}}{1-\bar\alpha_t}=\frac{\bar\alpha_{t-1}-\bar\alpha_t}{1-\bar\alpha_t}=P(\tau=t\mid\tau\le t).
+$$ {#eq-wt}
+
+### Worked example with numbers
+
+Take $T=5$ and $\beta_t=1/(T-t+1)$, i.e. $\beta=(\frac15,\frac14,\frac13,\frac12,1)$. The first value is the $\beta_1=0.2$ of slide 12. @tbl-t5 collects everything.
+
+| $t$ | 0 | 1 | 2 | 3 | 4 | 5 |
+|:--------------|:-----|:-----|:-----|:-----|:-----|:-----|
+| $\beta_t$ | -- | $1/5$ | $1/4$ | $1/3$ | $1/2$ | $1$ |
+| $\bar\alpha_t$ | $1$ | $4/5$ | $3/5$ | $2/5$ | $1/5$ | $0$ |
+| $P(\tau=t)$ | -- | $1/5$ | $1/5$ | $1/5$ | $1/5$ | $1/5$ |
+| $w_t$ | -- | $1$ | $1/2$ | $1/3$ | $1/4$ | $1/5$ |
+
+: The running example, $T=5$. {#tbl-t5}
+
+Now let $t=3$, $x_0=2$ and $x_3=m$. The column of $Q_3$ that belongs to $m$ is $x_3Q_3^\top=(\frac13,\frac13,\frac13,1)$; the row of $\bar Q_2$ that belongs to the clean token $2$ is $x_0\bar Q_2=(0,\frac35,0,\frac25)$. Their product is $(0,\frac15,0,\frac25)$, the normalizer is $x_0\bar Q_3x_3^\top=1-\bar\alpha_3=\frac35$, and
+
+$$
+q(x_2\mid x_3=m,x_0=2)=\big(0,\tfrac13,0,\tfrac23\big).
+$$
+
+A token that is masked at step $3$ was masked exactly at step $3$ with probability $\frac13$: it could have happened at steps $1$, $2$ or $3$, all equally likely. If instead $x_3=2$, the column is $(0,\frac23,0,0)$, the product $(0,\frac25,0,0)$, the normalizer $\bar\alpha_3=\frac25$, and the posterior is $(0,1,0,0)$.
+
+### Side by side with the Gaussian posterior
+
+The DDPM posterior is Gaussian with the mean
+
+$$
+\tilde\mu_t=\frac{\sqrt{\bar\alpha_{t-1}}\,\beta_t}{1-\bar\alpha_t}\,x_0+\frac{\sqrt{1-\beta_t}\,(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}\,x_t .
+$$
+
+For a masked token, the probability vector of the discrete posterior is
+
+$$
+\frac{\bar\alpha_{t-1}\,\beta_t}{1-\bar\alpha_t}\,x_0+\frac{1-\bar\alpha_{t-1}}{1-\bar\alpha_t}\,x_t\qquad(x_t=e_m^\top).
+$$
+
+The same two-term interpolation between $x_0$ and $x_t$, with the same denominators. In the numerators $\sqrt{\bar\alpha_{t-1}}$ has become $\bar\alpha_{t-1}$, and the factor $\sqrt{1-\beta_t}$ of $x_t$ has become $1$. Both factors are amplitude scalings of a Gaussian signal and have no meaning for probabilities. As in DDPM and DDIM [@ddim], the posterior is conditioned on the pair $(x_t,x_0)$. It is not a Markov transition, since it also depends on $x_0$, which is unknown when we generate. DDIM replaces $x_0$ by its estimate; the next section averages over a predicted distribution of $x_0$. This is one way to read the remark on slide 13, "Same structure as the Gaussian posterior $q(x_{t-1}\mid x_t,x_0)$ in DDPM; here it is a categorical distribution in closed form".
+
+## The reverse process: predict the clean token, then use the posterior {#sec-ch18-reverse}
+
+### The parameterization
+
+To generate, we need $p_\theta(\mathbf x_{t-1}\mid\mathbf x_t)$. The network could output this distribution directly, but D3PM does not do that (slide 14). The network receives $\mathbf x_t$ and answers, at each position, only the question
+
+> *what was the clean token?*
+
+The pipeline of slide 14 is $x_t\to$ network $\to\tilde p_\theta(\tilde x_0\mid x_t)\to$ posterior $\to p_\theta(x_{t-1}\mid x_t)$. For every position $i$ the network outputs a distribution $\tilde p_\theta(\tilde x_0^i\mid\mathbf x_t)$ over the vocabulary, an ordinary softmax classification. Everything else is known in closed form, and the reverse transition is assembled from it:
+
+$$
+p_\theta(x_{t-1}\mid\mathbf x_t)\;\propto\;\sum_{\tilde x_0}q(x_{t-1},x_t\mid\tilde x_0)\,\tilde p_\theta(\tilde x_0\mid\mathbf x_t).
+$$ {#eq-reverse}
+
+The factor $q(x_{t-1},x_t\mid\tilde x_0)=q(x_t\mid x_{t-1})\,q(x_{t-1}\mid\tilde x_0)$ is the numerator of the posterior of @thm-posterior. The proportionality constant is obtained by summing over the $K$ values of $x_{t-1}$. @eq-reverse is applied to each position separately, $p_\theta(\mathbf x_{t-1}\mid\mathbf x_t)=\prod_ip_\theta(x_{t-1}^i\mid\mathbf x_t)$, but every factor looks at the **whole** sequence $\mathbf x_t$ through the network. One Transformer evaluation gives all positions in parallel. The Transformer has no causal mask: position $i$ sees the visible tokens on its left and on its right. In vector form, with the row vector $\tilde p=\tilde p_\theta(\cdot\mid\mathbf x_t)$ over the clean token,
+
+$$
+p_\theta(x_{t-1}\mid\mathbf x_t)\;\propto\;x_tQ_t^\top\odot\tilde p\,\bar Q_{t-1},
+$$ {#eq-reverse-vec}
+
+because $\sum_{a}\tilde p_a[\bar Q_{t-1}]_{aj}[Q_t]_{jb}=[Q_t]_{jb}\,[\tilde p\,\bar Q_{t-1}]_j$. This is the posterior formula with the one-hot $x_0$ replaced by the soft prediction $\tilde p$.
+
+Where does the sum come from? From marginalization over the unknown clean token. Estimate the clean signal from the noisy state, ask how one gets from there to $x_{t-1}$, and sum over all possibilities. Written out, this gives the mixture
+
+$$
+q(x_{t-1}\mid\mathbf x_t)=\sum_{\tilde x_0}q(x_{t-1}\mid x_t,\tilde x_0)\,q(\tilde x_0\mid\mathbf x_t)
+=\sum_{\tilde x_0}\frac{q(x_{t-1},x_t\mid\tilde x_0)}{q(x_t\mid\tilde x_0)}\,q(\tilde x_0\mid\mathbf x_t).
+$$ {#eq-mixture}
+
+The first equality holds because, given its own clean token, position $i$ was corrupted independently of all others. Now replace the unknown $q(\tilde x_0\mid\mathbf x_t)$ by the network. Slide 14 uses the joint $q(x_{t-1},x_t\mid\tilde x_0)$ and normalizes at the end, which gives @eq-reverse. For absorbing noise this is the same: at a masked position the denominator $1-\bar\alpha_t$ does not depend on $\tilde x_0$, and at a visible position only one $\tilde x_0$ contributes. The same step appears in diffusion posterior sampling [@chung2023dps], where one has to integrate over the clean image $x_0\in\mathbb R^d$. That integral is intractable and must be approximated (DPS puts all the mass at the posterior mean). Here the sum runs over one axis only, the vocabulary of a single token, and is computed exactly.
+
+Why predict $x_0$ rather than $x_{t-1}$? (a) It is the same idea as $x_0$-prediction in DDPM: predict $x_0$, plug it into the closed-form posterior. (b) The target is the same for every $t$, so one network is shared across all noise levels. (c) The zeros of $Q_t$ are inherited automatically: a transition that the forward process can never make gets probability zero, whatever the network says [@austin2021, Sec. 3.3]. Point (c) is what makes the absorbing case so clean.
+
+### The absorbing case
+
+::: {#thm-ch18-reverse}
+## Reverse transition for absorbing noise (slide 14)
+Assume that the network puts no mass on [MASK], $\tilde p_\theta(m\mid\mathbf x_t)=0$, that $\tilde p_\theta(x_t\mid\mathbf x_t)>0$ at visible positions, and that the observed state has positive probability under the forward process ($\bar\alpha_t>0$ if it is visible, $\bar\alpha_t<1$ if it is masked). Then at each position:
+
+1. if $x_t\ne m$, then $x_{t-1}=x_t$ with probability one (**copy**; MDLM calls this *carry-over unmasking* [@sahoo2024mdlm]);
+2. if $x_t=m$, then $p_\theta(x_{t-1}=m\mid\mathbf x_t)=\dfrac{1-\bar\alpha_{t-1}}{1-\bar\alpha_t}=1-w_t$ (**stay masked**) and $p_\theta(x_{t-1}=y\mid\mathbf x_t)=w_t\,\tilde p_\theta(y\mid\mathbf x_t)$ for every real token $y$ (**unmask to $y$**).
+:::
+
+::: {.proof}
+List the joint probabilities $q(x_{t-1},x_t\mid\tilde x_0=y)$ for a real token $y$. The chain starts in $y$ and can only go $y\to m$, so
+
+* $q(x_{t-1}=y,\,x_t=y\mid y)=\bar\alpha_{t-1}(1-\beta_t)=\bar\alpha_t$,
+* $q(x_{t-1}=y,\,x_t=m\mid y)=\bar\alpha_{t-1}\beta_t$,
+* $q(x_{t-1}=m,\,x_t=m\mid y)=1-\bar\alpha_{t-1}$,
+
+and all other combinations have probability zero.
+
+*Visible, $x_t=z\ne m$.* Only $\tilde x_0=z$ and $x_{t-1}=z$ contribute, with the value $\bar\alpha_t\,\tilde p_\theta(z\mid\mathbf x_t)>0$. A single state carries all the mass; after normalization its probability is one. The value of $\tilde p_\theta(z\mid\mathbf x_t)$ cancels.
+
+*Masked, $x_t=m$.* For $x_{t-1}=y$, only $\tilde x_0=y$ contributes, giving $\beta_t\bar\alpha_{t-1}\tilde p_\theta(y\mid\mathbf x_t)$. For $x_{t-1}=m$ every $\tilde x_0$ contributes the same factor, giving $(1-\bar\alpha_{t-1})\sum_y\tilde p_\theta(y\mid\mathbf x_t)=1-\bar\alpha_{t-1}$. The sum over $x_{t-1}$ is $\beta_t\bar\alpha_{t-1}+1-\bar\alpha_{t-1}=1-\bar\alpha_t$. Divide.
+:::
+
+Observe the division of labour. *Whether* a token is revealed at step $t$ is decided by the fixed schedule, with probability $w_t$, for all tokens alike. *What* it becomes is decided by the network. The network never decides the order, and its output is irrelevant at visible positions.
+
+*Numbers.* In the running example ($T=5$, $t=3$, $w_3=\frac13$) suppose $x_3=m$ and the network says $\tilde p_\theta=(0.1,0.7,0.2)$. Then $p_\theta(x_2\mid x_3=m)=(\frac{0.1}{3},\frac{0.7}{3},\frac{0.2}{3},\frac23)=(0.033,0.233,0.067,0.667)$, see @fig-reverse.
+
+![One reverse step in the running example. (a) The network classifies the clean token and puts no mass on M. (b) The true posterior when the clean token is 2. (c) The model posterior: the network output scaled by the weight 1/3, plus the remaining 2/3 on M. The bars on M in (b) and (c) agree exactly, whatever the network does. This is why the KL divergence between (b) and (c) will only see the clean-token entry.](figures/lec17/jiankimr-reverse-step.png){#fig-reverse width=96%}
+
+
+## The training loss {#sec-ch18-loss}
+
+### The evidence lower bound
+
+The generative model is $p_\theta(\mathbf x_{0:T})=p(\mathbf x_T)\prod_{t=1}^Tp_\theta(\mathbf x_{t-1}\mid\mathbf x_t)$ with a fixed prior $p(\mathbf x_T)$. The marginal $p_\theta(\mathbf x_0)$ is a sum over all paths and is intractable, so we bound it as for DDPM. For one sequence $\mathbf x_0$, by Jensen's inequality, with $q(\mathbf x_{1:T}\mid\mathbf x_0)$ as the proposal,
+
+$$
+-\log p_\theta(\mathbf x_0)=-\log\,\mathbb E_{q(\mathbf x_{1:T}\mid\mathbf x_0)}\!\left[\frac{p_\theta(\mathbf x_{0:T})}{q(\mathbf x_{1:T}\mid\mathbf x_0)}\right]
+\le\mathbb E_q\!\left[\log\frac{q(\mathbf x_{1:T}\mid\mathbf x_0)}{p_\theta(\mathbf x_{0:T})}\right]=:L_{\mathrm{vb}}(\mathbf x_0).
+$$ {#eq-jensen}
+
+For $t\ge2$ rewrite the forward kernel with @eq-ch18-bayes, $q(\mathbf x_t\mid\mathbf x_{t-1})=q(\mathbf x_{t-1}\mid\mathbf x_t,\mathbf x_0)\,q(\mathbf x_t\mid\mathbf x_0)/q(\mathbf x_{t-1}\mid\mathbf x_0)$. In the product over $t=2,\dots,T$ the marginals telescope, $\prod_{t=2}^T\frac{q(\mathbf x_t\mid\mathbf x_0)}{q(\mathbf x_{t-1}\mid\mathbf x_0)}=\frac{q(\mathbf x_T\mid\mathbf x_0)}{q(\mathbf x_1\mid\mathbf x_0)}$, and the remaining factor $q(\mathbf x_1\mid\mathbf x_0)$ of the chain cancels the denominator:
+
+$$
+q(\mathbf x_{1:T}\mid\mathbf x_0)=q(\mathbf x_T\mid\mathbf x_0)\prod_{t=2}^Tq(\mathbf x_{t-1}\mid\mathbf x_t,\mathbf x_0).
+$$
+
+Insert this into @eq-jensen, pair the factors with equal $t$, and take the expectation over $\mathbf x_{t-1}$ given $(\mathbf x_t,\mathbf x_0)$ first. Each pair becomes a KL divergence, and the result is the formula of slide 15,
+
+$$
+\begin{aligned}
+L_{\mathrm{vb}}(\mathbf x_0)&=\underbrace{D_{\mathrm{KL}}\big(q(\mathbf x_T\mid\mathbf x_0)\,\|\,p(\mathbf x_T)\big)}_{L_T}
++\underbrace{\mathbb E_{q(\mathbf x_1\mid\mathbf x_0)}\big[-\log p_\theta(\mathbf x_0\mid\mathbf x_1)\big]}_{L_0}\\
+&\quad+\sum_{t=2}^T\mathbb E_{q(\mathbf x_t\mid\mathbf x_0)}\Big[D_{\mathrm{KL}}\big(q(\mathbf x_{t-1}\mid\mathbf x_t,\mathbf x_0)\,\|\,p_\theta(\mathbf x_{t-1}\mid\mathbf x_t)\big)\Big].
+\end{aligned}
+$$ {#eq-elbo}
+
+It is literally the DDPM bound. The only discrete subtlety concerns **supports**: every KL divergence is finite only if the second argument is positive wherever the first one is. For the middle terms this holds by @thm-ch18-reverse as soon as $\tilde p_\theta(x_0\mid\mathbf x_t)>0$, which a softmax guarantees. For $L_T$ it is a genuine constraint on the schedule, discussed below.
+
+### The KL splits over positions
+
+::: {#lem-split}
+## KL of product distributions
+If $q=\prod_iq^i$ and $p=\prod_ip^i$ on sequences, then $D_{\mathrm{KL}}(q\,\|\,p)=\sum_iD_{\mathrm{KL}}(q^i\,\|\,p^i)$.
+:::
+
+::: {.proof}
+$\mathbb E_q\big[\log\frac{\prod_iq^i(x^i)}{\prod_ip^i(x^i)}\big]=\sum_i\mathbb E_{q}\big[\log\frac{q^i(x^i)}{p^i(x^i)}\big]$, and the $i$-th term depends on $x^i$ only, whose marginal under $q$ is $q^i$.
+:::
+
+Both arguments in @eq-elbo are products over positions, so @lem-split applies. For $q(\mathbf x_{t-1}\mid\mathbf x_t,\mathbf x_0)$ this follows from @eq-factor, because positions are corrupted independently given $\mathbf x_0$. For $p_\theta$ it is how the reverse step was defined. Therefore the whole bound is a sum of **per-token** terms. With absorbing noise, each token is in one of only two situations (slide 15).
+
+::: {#thm-twocases}
+## The per-token KL (slide 15)
+Under the assumptions of @thm-ch18-reverse and $x_0\ne m$ (with $0\log\frac00=0$), at every position and every $t$ the divergence $D_{\mathrm{KL}}(q(x_{t-1}\mid x_t,x_0)\,\|\,p_\theta(x_{t-1}\mid\mathbf x_t))$ equals $0$ if $x_t\ne m$, and equals $-w_t\log\tilde p_\theta(x_0\mid\mathbf x_t)$ if $x_t=m$.
+:::
+
+::: {.proof}
+*Case 1, not masked.* By @prp-absorb-posterior the true posterior is the point mass at $x_t$. By @thm-ch18-reverse so is the model, because $x_t$ is the only state that can step into $x_t$. The divergence between two equal point masses is $0$.
+
+*Case 2, masked.* The true posterior has two atoms: $w_t$ on $x_0$ and $1-w_t$ on $m$. The model has $w_t\tilde p_\theta(y\mid\mathbf x_t)$ on each real token $y$, and the **same** $1-w_t$ on $m$. Hence
+$$
+D_{\mathrm{KL}}=w_t\log\frac{w_t}{w_t\,\tilde p_\theta(x_0\mid\mathbf x_t)}+(1-w_t)\log\frac{1-w_t}{1-w_t}=-w_t\log\tilde p_\theta(x_0\mid\mathbf x_t).
+$$
+:::
+
+@thm-twocases is the heart of the lecture: the posterior-matching problem collapses to a plain **cross-entropy on masked positions**, weighted by $w_t$. In the running example (clean token $2$, $x_3=m$, $\tilde p_\theta(2)=0.7$) the divergence between panels (b) and (c) of @fig-reverse is $\frac13\log\frac1{0.7}=0.119$ nats. Only masked positions produce a learning signal.
+
+### The two end terms
+
+**The term $L_0$ is the $t=1$ term of the same family.** At $t=1$ (with $\beta_1>0$) the weight is $w_1=\beta_1\bar\alpha_0/(1-\bar\alpha_1)=\beta_1/\beta_1=1$. A masked token in $\mathbf x_1$ is revealed with certainty, $p_\theta(x_0\mid\mathbf x_1)=\tilde p_\theta(x_0\mid\mathbf x_1)$, and a visible token is copied with probability one. So $L_0=\mathbb E_{q(\mathbf x_1\mid\mathbf x_0)}\big[\sum_{i:x_1^i=m}-\log\tilde p_\theta(x_0^i\mid\mathbf x_1)\big]$, the general formula at $t=1$. The sum may start at $t=1$ and no separate decoder is needed. (In DDPM, $L_0$ needs a special discretized decoder because the data live on a different space from the noisy states. Here they live on the same one.)
+
+**The term $L_T$ is either $0$ or $+\infty$.** The natural prior is the point mass on the all-[MASK] sequence. Per token $L_T=D_{\mathrm{KL}}\big((\bar\alpha_T\text{ on }x_0,\ 1-\bar\alpha_T\text{ on }m)\,\|\,\delta_m\big)$. If $\bar\alpha_T=0$ this is $0$. If $\bar\alpha_T>0$, even with the $\bar\alpha_T=0.01$ of slide 12, the term $\bar\alpha_T\log(\bar\alpha_T/0)$ is infinite. "Almost surely [MASK]" is fine for *sampling*. For the *bound* one must either set $\beta_T=1$ or give the prior a little mass on real tokens (@sec-exercises, Exercise 4). The D3PM schedule below ends with $\beta_T=1$ and has $L_T=0$ exactly.
+
+With $L_T=0$ and $L_0$ absorbed, and writing $L_{\mathrm{vb}}=\mathbb E_{\mathbf x_0}[L_{\mathrm{vb}}(\mathbf x_0)]$ for the average over the data,
+
+$$
+L_{\mathrm{vb}}=\mathbb E_{\mathbf x_0}\Bigg[\sum_{t=1}^Tw_t\;\mathbb E_{q(\mathbf x_t\mid\mathbf x_0)}\Big[\sum_{i:\,x_t^i=m}-\log\tilde p_\theta(x_0^i\mid\mathbf x_t)\Big]\Bigg].
+$$ {#eq-lvb-general}
+
+### Where the weight one over t comes from
+
+D3PM uses for absorbing noise the schedule $\beta_t=1/(T-t+1)$, proposed for binary data by @sohl2015. Its survival probabilities telescope (slide 16):
+
+$$
+\bar\alpha_t=\prod_{s=1}^t\Big(1-\frac1{T-s+1}\Big)=\prod_{s=1}^t\frac{T-s}{T-s+1}
+=\frac{T-1}{T}\cdot\frac{T-2}{T-1}\cdots\frac{T-t}{T-t+1}=\frac{T-t}{T}.
+$$ {#eq-telescope}
+
+By @eq-telescope, $\beta_t\bar\alpha_{t-1}=\frac1{T-t+1}\cdot\frac{T-t+1}{T}=\frac1T$ and $1-\bar\alpha_t=\frac tT$, so that
+
+$$
+w_t=\frac{\beta_t\bar\alpha_{t-1}}{1-\bar\alpha_t}=\frac{1/T}{t/T}=\frac1t .
+$$ {#eq-one-over-t}
+
+The reason is clearest with the masking time: $P(\tau=t)=1/T$ for every $t$, so **the masking time is uniform on the $T$ steps**. Given that this happened at or before step $t$, each of the $t$ candidate steps is equally likely, and "exactly at step $t$" has probability $1/t$. The rates $\frac1T,\frac1{T-1},\dots,\frac12,1$ increase because a uniform loss of $1/T$ of the *original* tokens per step needs an increasing rate among the *remaining* ones. It is also the schedule under which information is destroyed at a constant rate, $I(x_t;x_0)=\bar\alpha_tH(x_0)=(1-\frac tT)H(x_0)$ (Exercise 6; noted in @austin2021, Sec. 3.2). Substituting @eq-one-over-t in @eq-lvb-general gives the boxed formula of slide 16,
+
+$$
+L_{\mathrm{vb}}=\mathbb E_{\mathbf x_0}\Bigg[\sum_{t=1}^T\frac1t\;\mathbb E_{q(\mathbf x_t\mid\mathbf x_0)}\Big[\sum_{i:\,x_t^i=m}-\log\tilde p_\theta(x_0^i\mid\mathbf x_t)\Big]\Bigg].
+$$ {#eq-lvb}
+
+::: {.callout-note}
+**For readers of the paper.** App. A.3 of @austin2021 derives the same weight, but the intermediate display prints $(t-1)/T$ for $1-\prod(1-\beta_i)$. Only $t/T$, as on slide 16, is compatible with $\bar\alpha_t=(T-t)/T$ and with the result $1/t$. The paper then writes the $t=1$ term separately and merges it into one sum over $t=1,\dots,T$ in its Eq. (12), for the reason given in the previous subsection.
+:::
+
+### What is this loss?
+
+This question was put to the class, and the answer is worth spelling out, because the same loss comes back in every masked diffusion model of the following lectures. Read @eq-lvb from the inside out.
+
+1. $-\log\tilde p_\theta(x_0^i\mid\mathbf x_t)$ is the **cross-entropy** between the one-hot true token $x_0^i$ and the prediction of the network for position $i$. The conditioning is on the **whole** corrupted sequence $\mathbf x_t$, while the target is a **single** token. The index $i$ selects one row of the $N\times K$ matrix of @fig-axes, while $\mathbf x_t$ is the whole matrix.
+2. $\sum_{i:\,x_t^i=m}$: only masked locations count. In the example of slide 17, at $t=25$ the network is trained to say "to" at the first mask, "the" at the second, the beginning of "Community" at the third, and so on. At $t=128$ every position is masked and every token has to be predicted from nothing. For images the same is done pixel by pixel.
+3. $\mathbb E_{q(\mathbf x_t\mid\mathbf x_0)}$: the mask pattern is random. One draw is one instance; training runs over all patterns.
+4. $\sum_t$ and $\mathbb E_{\mathbf x_0}$: all noise levels and all training sequences.
+
+Compare what is parameterized. In the KL divergences of @eq-elbo the left argument is known, because it is built from the given $Q_t$. The right argument contains the network only through $\tilde p_\theta$, and $\tilde p_\theta$ is a *denoiser*. So minimizing $L_{\mathrm{vb}}$ (maximizing the ELBO $-L_{\mathrm{vb}}$) *is* training a denoiser of the masked sentence.
+
+The form of the loss is universal. Other kernels of masking type, other schedules, continuous time: at the end of the day one always arrives at the same masked cross-entropy, and **the only thing that differs is the weight**. With uniform noise the situation is more complicated (Exercise 2).
+
+### Reading the loss
+
+**It is BERT with a random mask ratio.** Draw $t$, mask every token independently with probability $t/T$, predict the masked tokens from the visible ones. BERT [@devlin2019] selects a fixed $15\%$ of the positions and is a representation learner. D3PM uses all ratios from $1/T$ to $1$ and is a generative model, because the ratios in between are exactly the intermediate states that the sampler will visit.
+
+**What the weight does.** The factor $1/t$ is largest for $t\to0$: it puts more emphasis on the cleaner sequences. The same thing happened for DDPM and DDIM. The bound produces a time-dependent weight, and later one relaxes it to a constant. The lecture recommends the same practice here: $w_t$ may be replaced by a constant. Slide 16 adds why the weight of a single token decreases: at step $t$ about $t/T$ of the tokens are masked, so each one counts less. The bookkeeping is exact: the expected number of masked tokens is $Nt/T$, so the total *weight* at step $t$ is $\frac1t\cdot\frac{Nt}{T}=\frac NT$ for every $t$ (@fig-loss). More generally, for any schedule the total weight is $N(1-\bar\alpha_t)w_t=N\,P(\tau=t)$: a schedule distributes the training signal over the time steps according to the law of the masking time.
+
+![The bookkeeping behind the weight 1/t, for T = 64 and N = 32 tokens. (a) The weight of one masked token falls like 1/t. (b) The expected number of masked tokens grows like t. (c) Their product, the total weight of a step, is constant. (The contribution to the loss is not, because the cross-entropy itself depends on t.)](figures/lec17/jiankimr-loss-accounting.png){#fig-loss width=96%}
+
+**What the network should learn.** For fixed $\mathbf x_t$ the expected loss is $\mathbb E_q[-\log\tilde p_\theta]=H(q)+D_{\mathrm{KL}}(q\,\|\,\tilde p_\theta)$ with $q=q(x_0^i\mid\mathbf x_t)$, so it is minimized by this conditional law. Masks are drawn independently of the values underneath, so this is the data distribution of token $i$ given the visible tokens, for every schedule.
+
+**The training algorithm.** The sum over $t$ is estimated by one random $t$ per sequence:
+
+1. draw $\mathbf x_0$ from the data and $t$ uniformly from $\{1,\dots,T\}$;
+2. mask each position independently with probability $t/T$ to obtain $\mathbf x_t$ (one shot, by @eq-absorb-marginal);
+3. run the network once and take a gradient step on $\frac{T}{t}\sum_{i:\,x_t^i=m}-\log\tilde p_\theta(x_0^i\mid\mathbf x_t)$.
+
+The factor $T$ compensates for drawing one term out of $T$, so the estimate is unbiased for @eq-lvb. The transition matrices have disappeared. This is why absorbing noise "scales" (slide 11).
+
+### The hybrid loss
+
+In practice D3PM trains with
+
+$$
+L_\lambda=L_{\mathrm{vb}}+\lambda\;\mathbb E_{q(\mathbf x_0)}\mathbb E_{q(\mathbf x_t\mid\mathbf x_0)}\big[-\log\tilde p_\theta(\mathbf x_0\mid\mathbf x_t)\big],
+$$ {#eq-hybrid}
+
+where $t$ is averaged over $1,\dots,T$: an extra unweighted cross-entropy that stabilizes training (slide 16; $\lambda=0.01$ for the absorbing text models and $\lambda=0.001$ for images in the paper). The paper explains the improvement by the gradient noise: the terms of $L_{\mathrm{vb}}$ change strongly in magnitude for small $t$, the cross-entropy varies much less [@austin2021, Sec. 6]. In practice both terms are estimated at one random $t$, so that a masked token receives the weight $\frac1t+\lambda$, up to a common factor: the added constant matters for large $t$, where $\frac1t$ is small.
+
+### The continuous-time limit
+
+Let $\bar\alpha_t=\alpha(t/T)$ with a twice differentiable decreasing $\alpha$, $\alpha(0)=1$, $\alpha(1)=0$, and assume that the expected cross-entropy per masked token is bounded and continuous in $s=t/T$; write $\mathbf x_s$ for $\mathbf x_t$. By the second form of @eq-wt, with $s=t/T$,
+
+$$
+w_t=\frac{\alpha(s-\frac1T)-\alpha(s)}{1-\alpha(s)}=\frac1T\cdot\frac{-\alpha'(s)}{1-\alpha(s)}+O(T^{-2}),
+$$
+
+for fixed $s>0$. Near $s=0$ the expansion is not uniform, but $w_t$ only ever appears multiplied by the number of masked tokens, whose expectation is $N(1-\bar\alpha_t)$, and $(1-\bar\alpha_t)w_t=P(\tau=t)=\alpha(s-\frac1T)-\alpha(s)$ is the increment of a smooth function. So the sum is a Riemann sum,
+
+$$
+L_{\mathrm{vb}}\;\longrightarrow\;L_\infty=\int_0^1\frac{-\alpha'(s)}{1-\alpha(s)}\;\mathbb E\Big[\sum_{i\text{ masked}}-\log\tilde p_\theta(x_0^i\mid\mathbf x_s)\Big]ds .
+$$ {#eq-cont}
+
+This is the objective of MD4 [@shi2024md4] and MDLM [@sahoo2024mdlm], which Part III of the deck takes up. For $\alpha(s)=1-s$ the weight is $1/s$, since $\frac1t=\frac1T\cdot\frac1s$ and $\sum_t\frac1tf(\frac tT)\to\int_0^1\frac1sf(s)\,ds$. The weight is not integrable at $s=0$, but the integral is finite: the number of masked tokens is of order $N(1-\alpha(s))$ and cancels the denominator.
+
+## Sampling {#sec-sampling}
+
+### The algorithm
+
+Sampling runs the reverse chain of slide 14 from the prior:
+
+1. start with $\mathbf x_T=([\text{MASK}],\dots,[\text{MASK}])$;
+2. for $t=T,T-1,\dots,1$: run the network once on $\mathbf x_t$; **copy** every visible token; for every masked position, independently, with probability $w_t$ ($=1/t$ under the D3PM schedule) **unmask** it, drawing its value from $\tilde p_\theta(\cdot\mid\mathbf x_t)$; otherwise leave it masked;
+3. return $\mathbf x_0$.
+
+At $t=1$ the probability is $w_1=1$, so no mask survives. On average $\frac1t\cdot\frac{Nt}T=\frac NT$ tokens are revealed per step. The cost is $T$ network calls, independent of $N$, against $N$ calls for the autoregressive model. Slide 17 shows this at work; @fig-traj shows a run on weather sequences, with the exact conditional distributions in place of a network.
+
+![Reverse trajectory of an absorbing D3PM on a weather sequence of N = 40 tokens with T = 40 steps, sampled with the exact conditional distributions of the weather chain (one run, NumPy seed 4). Time runs from top (all masked) to bottom. Every column changes color exactly once and then stays, because visible tokens are copied. The reveal order is random and unrelated to the position.](figures/lec17/jiankimr-trajectory.png){#fig-traj width=88%}
+
+### Reading slide 17
+
+*Text.* The slide shows a model trained on LM1B [@chelba2013] with $128$ steps. At $t=128$ everything is [MASK]. At $t=25$ we read "In response [MASK] the demands , [MASK] [MASK]y Workers union said [MASK] backflow fund [MASK]s would face further investigation and a fine.", and at $t=0$ the blanks are filled with *to*, *the*, *Communit(y)*, *the*, *manager(s)*. Two predictions can be checked: every token visible at $t=25$ is still there at $t=0$, and a fraction of about $25/128\approx20\%$ is masked (here $5$ of roughly $25$ word pieces). The piece "y" is revealed before the beginning of its word, which a left-to-right model cannot do.
+
+*Images.* The lower half shows CIFAR-10 images [@krizhevsky2009] emerging from gray. Here the tokens are pixel values, and the absorbing state is *defined* as the gray value $128$ in each color channel [@austin2021, App. A.2.2]. So an all-gray image is the all-[MASK] state, and the colored dots are values that have been revealed.  One caution: $128$ is also a legitimate pixel value, so the assumption $x_0\ne m$ of the theorems above holds for text with a separate [MASK] symbol, and for images only up to the pixels that are truly gray. @fig-d3pm-sampling reproduces both halves of the slide.
+
+![D3PM sampling, reproduced from Figures 2 and 3 of @austin2021. Top: text is generated by iteratively unmasking tokens, several per step and in no fixed left-to-right order. Bottom: CIFAR-10 images emerge from the all-gray absorbing state as pixel values are revealed. These are the runs the reading above and @sec-sampling only narrate.](figures/lec17/Wonseok-Oh-d3pm-sampling.png){#fig-d3pm-sampling width=100%}
+
+### Never revised, and why many steps are needed
+
+A token, once revealed, is never revised. A mistake stays in the sequence and is treated as context by all later steps. There is a source of mistakes even with a *perfect* network: tokens revealed in the **same** step are drawn independently and ignore each other. If the data are "New York" and "Los Angeles" with equal probability and both words are revealed in one step, half of the outputs are "New Angeles" or "Los York". With the D3PM schedule two given tokens share a step with probability $1/T$, so in this example the failure probability is $\frac1{2T}$: it vanishes only with many steps. In the limit no two tokens share a step and the sampler is an autoregressive model in random order.
+
+## Results, and DDPM versus D3PM {#sec-compare}
+
+### Published results, in passing
+
+Slides 18 and 19 reproduce results of @austin2021 and were only shown briefly. @tbl-ch18-results extracts what is needed for the discussion below.
+
+| Model (CIFAR-10) | IS, higher is better | FID, lower is better | NLL, bits per dim. |
+|:-----------------------------|:---------------|:---------------|:--------------|
+| D3PM uniform, $L_{\mathrm{vb}}$ | 5.99 | 51.27 | $\le5.08$ |
+| D3PM absorbing, $L_{\mathrm{vb}}$ | 6.26 | 41.28 | $\le4.83$ |
+| D3PM absorbing, $L_\lambda$ ($\lambda=0.001$) | 6.78 | 30.97 | $\le4.40$ |
+| D3PM Gauss, $L_\lambda$ | 8.54 | 8.34 | $\le3.975$ |
+| D3PM Gauss + logistic, $L_\lambda$ | 8.56 | 7.34 | $\le3.435$ |
+| DDPM, $L_{\mathrm{simple}}$ | 9.46 | 3.17 | $\le3.75$ |
+
+: Image generation on CIFAR-10, numbers from slide 18 (Table 3 of @austin2021). {#tbl-ch18-results}
+
+(IS is the inception score, FID the Frechet inception distance, NLL the bound on the negative log-likelihood; $L_{\mathrm{simple}}$ is the unweighted DDPM loss, "logistic" a truncated logistic output distribution.) The hybrid loss of @eq-hybrid improves the absorbing model clearly. Among the discrete kernels, the one that knows the order of the pixel values, the discretized Gaussian of @eq-nn, is by far the best for images already with the same loss ($8.34$ against $30.97$). And the absorbing kernel, the one that scales for text, is an order of magnitude behind DDPM in FID. In likelihood the best discrete model is ahead of DDPM ($3.435$ against $3.75$).
+
+| LM1B, perplexity (lower is better) | 1000 steps | 128 steps | 64 steps |
+|:-----------------------------------|:-----------|:----------|:---------|
+| D3PM uniform | 137.9 | 139.2 | 145.0 |
+| D3PM nearest-neighbour | 149.5 | 158.6 | 160.4 |
+| D3PM absorbing | 76.9 | 80.1 | 83.6 |
+| autoregressive Transformer, same size | | 43.6 | |
+
+: Text generation on LM1B, Table 2 of @austin2021; slide 19 shows the curves of its Figure 2 for the uniform and the mask model. The autoregressive model makes one call per token, 128 for this context length. {#tbl-lm1b}
+
+For **text** (@tbl-lm1b) the structured kernel changes its place. The similarity of word embeddings does not help, the nearest-neighbour kernel is the worst, and masking is the best by a factor of almost two. On slide 19 the mask model is better than the uniform one at every number of steps. Its curve is nearly flat down to about $32$ steps and then deteriorates quickly: read off the plot, the perplexity is about $110$ with $10$ steps, $170$ with $5$ and $690$ with $2$. A perfect network would show the same tendency (@sec-sampling).
+
+### Side by side
+
+Slide 20 compares the two constructions line by line.
+
+| | DDPM (Gaussian) | D3PM (discrete) | D3PM, absorbing |
+|:-----------|:----------------|:------------------|:------------------|
+| State | $x\in\mathbb R^d$ | one-hot token, $K$ categories | real token or $m$ |
+| One step | $\mathcal N(\sqrt{1-\beta_t}\,x_{t-1},\beta_tI)$ | $\mathrm{Cat}(x_{t-1}Q_t)$ | mask with prob. $\beta_t$ |
+| Many steps | $\mathcal N(\sqrt{\bar\alpha_t}\,x_0,(1-\bar\alpha_t)I)$ | $\mathrm{Cat}(x_0Q_1\cdots Q_t)$ | masked with prob. $1-\bar\alpha_t$ |
+| Prior $x_T$ | $\mathcal N(0,I)$ | all [MASK], or uniform | all [MASK] |
+| Posterior | Gaussian, closed form | $x_tQ_t^\top\odot x_0\bar Q_{t-1}$, normalized | $w_t$ on $x_0$, $1-w_t$ on $m$ |
+| Network | $\epsilon$ or $x_0$ | $\tilde p_\theta(x_0\mid\mathbf x_t)$ | the same, no mass on $m$ |
+| Loss (absorbing) | weighted MSE on $\epsilon$ | $\frac1t$-weighted cross-entropy on masked tokens | the same |
+
+: DDPM against D3PM: slide 20, with a column for the absorbing kernel added. {#tbl-ch18-summary}
+
+Two lines were discussed in the lecture.
+
+*State.* For a megapixel image the DDPM state is one vector with $d\approx10^6$ entries. The D3PM state is described **one token at a time**. Still, all tokens are denoised simultaneously and with knowledge of each other. This knowledge does not come from $Q_t$, under which the positions are independent, but from $\tilde p_\theta(\cdot\mid\mathbf x_t)$, whose input is the whole sentence.
+
+*Network.* In DDPM the network is tied to the posterior **mean**: by Tweedie's formula, $\epsilon$-prediction, the score and $\mathbb E[x_0\mid x_t]$ are the same information. In D3PM the network estimates the posterior **probabilities** of the clean token directly. (A mean would be useless: the average of two words is not a word.)
+
+## Discussion: why is masking not as successful for images? {#sec-ch18-discussion}
+
+D3PM appeared around the time of DDPM and was tested on images from the beginning. Yet for a long time, discrete diffusion has not been successful in the image domain. Why? At the end of either forward process all information is gone, so what is the difference? The lecturer called this discussion perhaps the most constructive part of the lecture, because understanding it is the way to improve such models, and presented it as an open problem.
+
+### What the reason is not
+
+*Not the quantization.* A student pointed to the continuity of the color space. But even with small blocks, and for $8$-bit images, where the set of tokens is not big, masking one pixel at a time is still not as good as Gaussian noise.
+
+*Not interpolation.* A student suggested that Gaussian noise has some interpolating effect. But noise is added pixel by pixel and interpolates nothing. Conversely, blurring does interpolate, and it does not work as well either: **cold diffusion** [@bansal2022cold] replaces Gaussian noise by arbitrary degradations such as blurring or masking. It is interesting, and it never took the place of the Gaussian.
+
+### The argument of the lecture: look at the initial distribution
+
+Another student pointed to the initial distribution: the corruption by masking is identical everywhere, whereas every Gaussian corruption is a fresh random value. The lecturer developed this into the answer. It is most easily seen in the space of distributions (@fig-prior).
+
+* **Gaussian noise.** In high dimension $\mathcal N(0,I)$ concentrates near a sphere, as discussed earlier in the course under the geometry of diffusion. The data distribution has many modes. Adding Gaussian noise blurs them until they merge, so **every mode is connected** to the noise sphere. Going back, one starts somewhere on the sphere and easily finds a path to some mode, and different starting points lead to different modes. Diversity is not sacrificed.
+* **Masking.** The fully masked state is a *single point*, a Dirac mass in a high-dimensional space. The network has to go from one point to the entire complicated, multi-modal distribution. It may find its way to a nearby mode and have difficulties to reach others. Noiseless blurring has the same defect: if everything is blurred out, one starts from a Dirac mass again.
+
+The same picture explains why **distillation** works in the Gaussian case. Distillation, the topic of the preceding lectures, learns all these paths from the noise. With a Dirac mass as the initial noise this way of generating is, in the lecturer's view, fundamentally limited. (A supplement to make this concrete: from the all-[MASK] state, a single step draws every token independently, so one step can never produce more than a product of the marginal distributions, however good the network is.)
+
+The lecturer was careful about the conclusion: it was left open whether masking is the right way of corrupting a signal, at least for images.
+
+![The initial distribution decides how many ways lead to the data. (a) Deterministic probability-flow trajectories for two data modes in one dimension, computed exactly from the marginal quantiles: each noise value has its own path, half of them lead to each mode, and the map from noise to data can be distilled into one step (data: equal mixture of two Gaussians at 1 and -1 with standard deviation 0.08; signal and noise coefficients cos and sin). (b) The masked chain starts in exactly one state. For the two cities of @sec-sampling, all diversity has to be created by random draws on the way; if both tokens are drawn in one step, half of these draws are impossible outputs (dashed).](figures/lec17/jiankimr-prior.png){#fig-prior width=98%}
+
+### Could one change the starting point?
+
+Two suggestions were discussed at the end.
+
+* *A multi-modal prior, for example a mixture of Gaussians, for continuous diffusion.* One would have to know the number of modes and estimate them, while the standard Gaussian needs no estimation and is still effective in recovering all modes. The algorithm becomes more complicated and less scalable. It may be useful in special cases, for instance for diversity or for policies.
+* *A richer initial state for discrete diffusion.* The lecturer did not know whether one can start from a continuous or multi-modal distribution instead of one mask, but it may be a way to improve the performance. Related is the renewed interest in **continuous diffusion language models**, which embed tokens in $\mathbb R^d$, start from a Gaussian and thereby recover the properties of continuous diffusion [for an early example see @li2022diffusionlm]. Whether they scale in comparison with autoregressive models, whose performance is already very high, is open. The lecture pointed to a third way as a very important area of current research: keep the autoregressive model and let diffusion generate several tokens at once. It is the subject of Part VIII of the deck.
+
+## Worked experiment {#sec-experiment}
+
+The listing (PyTorch, about a minute on one GPU) trains a small D3PM on the weather chain of slide 9 and samples from it. The data are sequences of $N=6$ days, the network is a two-layer bidirectional Transformer with $10^5$ parameters, and $T=64$. The only D3PM-specific lines are the mask probability `t / T`, the weight `T / t` of @eq-lvb, and the reveal probability `1 / t`.
+
+```{.python}
+import torch, torch.nn as nn, torch.nn.functional as F
+torch.manual_seed(0)
+dev = "cuda" if torch.cuda.is_available() else "cpu"
+K, M, N, T = 3, 3, 6, 64        # tokens 0,1,2 = weather; M = 3 is [MASK]
+Tw = [[.5, .3, .2], [.2, .4, .4], [.1, .1, .8]]
+Tw = torch.tensor(Tw, device=dev)
+pi = torch.tensor([.2, .2, .6], device=dev)
+
+def data(B):                    # clean sequences: the weather chain
+    x = [torch.multinomial(pi.expand(B, 3), 1)]
+    for _ in range(N - 1):
+        x.append(torch.multinomial(Tw[x[-1][:, 0]], 1))
+    return torch.cat(x, 1)
+
+class Net(nn.Module):           # bidirectional: no causal mask
+    def __init__(s, d=64):
+        super().__init__()
+        s.tok = nn.Embedding(K + 1, d)
+        s.pos = nn.Parameter(.02 * torch.randn(N, d))
+        layer = nn.TransformerEncoderLayer(
+            d, 4, 4*d, dropout=0., batch_first=True, norm_first=True)
+        s.enc = nn.TransformerEncoder(layer, 2)
+        s.out = nn.Linear(d, K)  # K logits: no mass on [MASK]
+    def forward(s, xt):
+        return s.out(s.enc(s.tok(xt) + s.pos))
+
+net = Net().to(dev)
+opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, 6000)
+last = []
+for step in range(6000):
+    x0 = data(512)
+    t = torch.randint(1, T + 1, (512, 1), device=dev)
+    mask = torch.rand(x0.shape, device=dev) < t / T  # P(masked) = t/T
+    xt = torch.where(mask, M, x0)
+    ce = F.cross_entropy(net(xt).transpose(1, 2), x0, reduction="none")
+    loss = (T / t * mask * ce).sum(1).mean()         # estimates L_vb
+    opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+    if step >= 5000: last.append(loss.item())
+
+h = lambda p: -(p * p.log()).sum(-1)                 # entropies
+H = h(pi) + (N - 1) * (pi * h(Tw)).sum()             # of the data
+print("L_vb", sum(last) / len(last), "H(data)", H.item())
+
+@torch.no_grad()
+def sample(B):
+    x = torch.full((B, N), M, device=dev)            # x_T: all [MASK]
+    for t in range(T, 0, -1):
+        prob = net(x).softmax(-1).view(-1, K)
+        draw = torch.multinomial(prob, 1).view(B, N)
+        reveal = torch.rand(x.shape, device=dev) < 1 / t   # w_t = 1/t
+        x = torch.where((x == M) & reveal, draw, x)  # visible: copied
+    return x
+
+x = sample(200_000)
+pair = 3 * x[:, :-1] + x[:, 1:]                      # count transitions
+C = torch.bincount(pair.flatten(), minlength=9).view(3, 3).float()
+print((C / C.sum(1, keepdim=True)).cpu().numpy().round(3))
+```
+
+The average of the loss over the last $1000$ steps is $4.97$ nats (one run with seed 0 on one GPU; the estimate fluctuates by about $0.01$). Since $L_{\mathrm{vb}}\ge-\mathbb E\log p_\theta(\mathbf x_0)\ge H(\mathbf x_0)$, it cannot fall below the data entropy, which is $4.95$ nats here; the small excess is the price of finitely many steps and of an imperfect network. @tbl-train compares the transition frequencies in $200\,000$ generated sequences with the matrix of @eq-weather. The model was never shown this matrix. It saw only masked sequences.
+
+| from / to | Rainy | Cloudy | Sunny |
+|:----------|:--------------|:--------------|:--------------|
+| Rainy | 0.494 (0.5) | 0.297 (0.3) | 0.210 (0.2) |
+| Cloudy | 0.200 (0.2) | 0.391 (0.4) | 0.409 (0.4) |
+| Sunny | 0.102 (0.1) | 0.103 (0.1) | 0.795 (0.8) |
+
+: Transition frequencies of the generated sequences; true values in parentheses. {#tbl-train}
+
+## Common mistakes {#sec-mistakes}
+
+* **Transposing.** $x_tQ_t^\top$ is a *column* of $Q_t$, $x_0\bar Q_{t-1}$ is a *row* of $\bar Q_{t-1}$. Both are row vectors of length $K$.
+* **Giving [MASK] a logit.** If $\tilde p_\theta(m\mid\mathbf x_t)>0$, @thm-ch18-reverse fails and masks can survive at $t=0$ (Exercise 3).
+* **Confusing $\beta_t$ and $w_t$.** $\beta_t=P(\tau=t\mid\tau\ge t)$ looks forward and increases under the D3PM schedule. $w_t=P(\tau=t\mid\tau\le t)$ looks backward and decreases.
+
+## Summary {#sec-ch18-summary}
+
+The chain of implications of the lecture in one sentence: *a Markov chain needs no Gaussian; with a masking chain the posterior has two atoms; with $x_0$-prediction the model has the same atom on [MASK]; so the KL is a cross-entropy; with a uniform masking time its weight is $1/t$; and the sampler reveals each masked token with probability $1/t$.* @tbl-ch18-summary is the one-page version. What the construction pays for its simplicity is the starting point: one single masked state instead of a sphere of noise (@sec-ch18-discussion).
+
+## Exercises with solutions {#sec-exercises}
+
+**Exercise 1 (weather).** Compute $p_2$ for the start of slide 9, once by a matrix product and once from @eq-weather-closed.
+
+*Solution.* $p_2=(0.31,0.23,0.46)T$. Rainy: $0.155+0.046+0.046=0.247$. Cloudy: $0.093+0.092+0.046=0.231$. Sunny: $0.062+0.092+0.368=0.522$. Closed form: $\frac16\cdot\frac14=\frac1{24}=0.04167$ and $\frac2{15}\cdot\frac1{25}=0.00533$, so $(0.2+0.04167+0.00533,\ 0.2+0.04167-0.01067,\ 0.6-0.08333+0.00533)=(0.247,0.231,0.522)$.
+
+**Exercise 2 (uniform posterior).** $K=3$, uniform kernel with $\beta_1=0.3$, $\beta_2=0.4$, $x_0=1$. Compute $q(x_1\mid x_2,x_0)$ for $x_2=1$ and for $x_2=2$. How does it differ from the absorbing case?
+
+*Solution.* Row of $Q_1$ for $x_0=1$: $(0.8,0.1,0.1)$. Column of $Q_2$ for $x_2=1$: $(0.7333,0.1333,0.1333)$. Product $(0.5867,0.0133,0.0133)$ with sum $0.6133$; check: $\bar\alpha_2+(1-\bar\alpha_2)/3=0.42+0.1933$. Posterior $(0.957,0.022,0.022)$. For $x_2=2$ the column is $(0.1333,0.7333,0.1333)$, the product $(0.1067,0.0733,0.0133)$ with sum $0.1933$, the posterior $(0.552,0.379,0.069)$. Even when $x_2=x_0$ the posterior is not a point mass, because a token may leave and return. A visible token is not certain, so *every* position contributes to the loss and no two-case simplification is available.
+
+**Exercise 3 (a network that leaks mass to the mask).** Let $\tilde p_\theta(m\mid\mathbf x_t)=\varepsilon$. Find the probability that a masked token stays masked, and evaluate it for $\varepsilon=0.1$, $t=1$, $T=5$.
+
+*Solution.* Starting from $\tilde x_0=m$ the chain stays in $m$, so $q(x_{t-1}=m,x_t=m\mid\tilde x_0=m)=1$. Mass on $m$: $(1-\varepsilon)(1-\bar\alpha_{t-1})+\varepsilon$. Mass on real tokens: $(1-\varepsilon)\beta_t\bar\alpha_{t-1}$. Hence the probability is $\frac{(1-\varepsilon)(1-\bar\alpha_{t-1})+\varepsilon}{(1-\varepsilon)(1-\bar\alpha_t)+\varepsilon}$. At $t=1$: $0.1/(0.9\cdot0.2+0.1)=0.357$. Instead of being revealed with certainty, more than a third of the remaining masks survive in the final output.
+
+**Exercise 4 (the prior term).** Let $\bar\alpha_T=0.01$ as on slide 12, with three real tokens. (a) Why is $L_T=\infty$ for the prior $\delta_m$? (b) Use the prior that puts $1-\eta$ on $m$ and $\eta/3$ on each real token. Compute $L_T$ per token and the best $\eta$.
+
+*Solution.* (a) $x_T=x_0$ has probability $0.01$ under $q$ and $0$ under the prior. (b) $L_T=0.01\log\frac{0.01}{\eta/3}+0.99\log\frac{0.99}{1-\eta}$. The derivative vanishes at $\eta=0.01$, where $L_T=0.01\log3=0.011$ nats. The remaining cost is the probability of survival times the uncertainty of the surviving value.
+
+**Exercise 5 (constant rate).** Let $\beta_t=\beta$ for all $t$. Find $w_t$ and the distribution of the training signal over $t$.
+
+*Solution.* $\bar\alpha_t=(1-\beta)^t$, so $w_t=\frac{\beta(1-\beta)^{t-1}}{1-(1-\beta)^t}$ with $w_1=1$. The total weight at step $t$ is $N\,P(\tau=t)=N\beta(1-\beta)^{t-1}$, a geometric law: most of the signal goes to lightly masked inputs, and the steps near $T$ contribute almost nothing. Compare @fig-schedule.
+
+**Exercise 6 (mutual information).** Let $H(x_0)>0$. Show that for absorbing noise $I(x_t;x_0)=\bar\alpha_tH(x_0)$ for a single token, and that $\beta_t=1/(T-t+1)$ is the *only* schedule for which the information decreases linearly to zero.
+
+*Solution.* Given $x_t\neq m$ (probability $\bar\alpha_t$) the conditional entropy of $x_0$ is $0$. Given $x_t=m$ it is $H(x_0)$, since the event $x_t=m$ is independent of $x_0$. So $H(x_0\mid x_t)=(1-\bar\alpha_t)H(x_0)$. Linearity means $\bar\alpha_t=1-t/T$, and then $1-\beta_t=\bar\alpha_t/\bar\alpha_{t-1}=\frac{T-t}{T-t+1}$.
+
+## Connections and further reading {#sec-ch18-connections}
+
+**Within the course.** The ELBO manipulation is that of the DDPM lecture, word for word; the reader may lay @eq-elbo next to it. Part II of the deck lets $T\to\infty$: transition matrices become rate matrices of continuous-time Markov chains [@campbell2022], and the role of the score is taken by probability ratios, the concrete score of SEDD [@lou2024]. Part III develops @eq-cont into MD4 and MDLM. The background on generative models, statistical distances and variational bounds is Chapter 13 of @gdl.
+
+**Sources.** D3PM is @austin2021 (arXiv:2107.03006): forward kernels in Sec. 3.1 and App. A.2, schedules in Sec. 3.2, the parameterization of @eq-reverse in Sec. 3.3, the hybrid loss in Sec. 3.4, the derivation of the $1/t$ loss in App. A.3. Its Sec. 4 observes that BERT is a one-step diffusion model. Predecessors are @sohl2015 (arXiv:1503.03585) and @hoogeboom2021 (arXiv:2102.05379). Iterative decoding that may re-mask uncertain tokens, unlike D3PM, is due to @ghazvininejad2019 (arXiv:1904.09324).
+
+**About this note.** It follows the lecture of 17 November 2026 and its slides [@lecture-slides-discrete]. The figures were drawn, and all numerical experiments run, for this note, with two exceptions: @fig-weather-chain is the diagram of slide 9, originally from [GeeksforGeeks](https://www.geeksforgeeks.org/nlp/markov-chains-in-nlp/), and @fig-d3pm-sampling is reproduced from Figures 2 and 3 of @austin2021.
+
+---
+
+*Based on the scribe note of Jian Kim, with the materials from Wonseok Oh and Dong Kyu Shin. Edited by Jong Chul Ye.*

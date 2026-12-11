@@ -27,7 +27,10 @@ judgement and every time cost an editor a dozen turns:
   pointed at the book's own key for the same work, or added to
   references.bib from the note's entry (scripts/cites.py).
 * non-ASCII characters, which the lualatex build fails on. Every chapter in
-  the book is pure ASCII today and this keeps it that way.
+  the book is pure ASCII today and this keeps it that way: dashes, curly
+  quotes, Greek letters and mathematical symbols are rewritten as the ASCII
+  or LaTeX the build takes (scripts/pdftext.py); anything else, and anything
+  in code, still blocks.
 
 None of that needs an editor and none of it needs a model. Default is a dry
 run; `--apply` writes. Anything the script cannot do without a decision --
@@ -52,6 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from promote import chapter_for  # noqa: E402  (same directory, by design)
 from cites import reconcile  # noqa: E402
+from pdftext import said as rewrote, to_pdf  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -306,6 +310,11 @@ def main() -> int:  # noqa: C901  (a checklist; splitting it hides the order)
     blocking += cblock
 
     # 7. non-ASCII -----------------------------------------------------------
+    # a dash, a curly quote or a Greek letter the merge typed is rewritten in a
+    # spelling the build takes (scripts/pdftext.py); what has none still blocks
+    text, n = to_pdf(text)
+    if n:
+        fixed.append(rewrote(n))
     for i, line in enumerate(text.splitlines(), 1):
         for j, ch in enumerate(line, 1):
             if ord(ch) > 127:

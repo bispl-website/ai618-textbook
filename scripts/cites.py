@@ -8,13 +8,16 @@ exits 0. Chapter 17 reached the render gate that way with 22 of them.
 
 For each key the chapter cites and `references.bib` does not have:
 
-1. find the entry in the lecture's notes (their `references:` front matter);
+1. find the entry in the lecture's notes -- their `references:` front matter, or
+   the .bib file their `bibliography:` names. Lecture 17's base note kept its
+   references in a .bib, and reading only the front matter left twelve keys
+   "found nowhere" that were defined one folder away;
 2. if the book already holds the same work -- same arXiv id, same DOI, or the
    same title -- rewrite the citation to the book's key. `@cm` becomes
    `@song2023consistency`; a note's `@slides` becomes the deck's
    `@lecture-slides-*` entry;
 3. otherwise append the note's entry to references.bib, as BibTeX, under the
-   note's key;
+   note's key (an entry that came from a .bib is copied as it was written);
 4. a key found nowhere is blocking: nothing can be guessed for it.
 
 Called from chapter_fix.py, which owns the dry run / --apply switch.
@@ -76,8 +79,33 @@ def bib_index(bib: str) -> dict[str, dict]:
     return out
 
 
+def bib_items(qmd: Path, fm: dict, scribe: Path) -> list[dict]:
+    """The entries of the .bib files a note names, shaped like its CSL items.
+
+    The path comes out of a student's note, so only a .bib inside the scribe
+    repository is read."""
+    names = fm.get("bibliography") or []
+    out: list[dict] = []
+    for name in [names] if isinstance(names, str) else names:
+        at = (qmd.parent / str(name)).resolve()
+        if (at.suffix != ".bib" or not at.is_file()
+                or not at.is_relative_to(scribe.resolve())):
+            continue
+        bib = at.read_text(encoding="utf-8")
+        starts = list(BIB_ENTRY.finditer(bib))
+        idx = bib_index(bib)
+        for i, m in enumerate(starts):
+            end = starts[i + 1].start() if i + 1 < len(starts) else len(bib)
+            chunk = bib[m.start(): end]
+            chunk = chunk[: chunk.rfind("}") + 1]
+            e = idx[m.group(2)]
+            out.append({"id": m.group(2), "type": e["type"], "title": e["title"],
+                        "arxiv": e["arxiv"], "DOI": e["doi"], "_bibtex": chunk})
+    return out
+
+
 def note_items(scribe: Path, lec: str) -> dict[str, list[dict]]:
-    """id -> the CSL items the lecture's notes define under it."""
+    """id -> the items the lecture's notes define under it."""
     out: dict[str, list[dict]] = {}
     for qmd in sorted((scribe / "lectures" / lec / "submissions").glob("*.qmd")):
         text = qmd.read_text(encoding="utf-8")
@@ -88,7 +116,7 @@ def note_items(scribe: Path, lec: str) -> dict[str, list[dict]]:
             fm = yaml.safe_load(m.group(1)) or {}
         except yaml.YAMLError:
             continue
-        for it in fm.get("references") or []:
+        for it in (fm.get("references") or []) + bib_items(qmd, fm, scribe):
             if isinstance(it, dict) and it.get("id"):
                 it = dict(it, _from=qmd.stem)
                 out.setdefault(str(it["id"]), []).append(it)
@@ -107,6 +135,13 @@ def is_slides(key: str, it: dict) -> bool:
     return "slide" in blob or it.get("type") == "speech"
 
 
+def part_no(title: str) -> str:
+    """The "7" of "Part 7: Discrete Diffusion". The deck's parts share every
+    other word of their titles, so the number is what tells them apart."""
+    m = re.search(r"(?i)\bpart\s+(\d+(?:\.\d+)?)", title or "")
+    return m.group(1) if m else ""
+
+
 def match_existing(key: str, it: dict, idx: dict[str, dict]) -> str | None:
     ax, doi = item_arxiv(it), str(it.get("DOI", "")).lower()
     title = str(it.get("title", ""))
@@ -118,10 +153,15 @@ def match_existing(key: str, it: dict, idx: dict[str, dict]) -> str | None:
         if title and norm_title(e["title"]) == norm_title(title):
             return k
     if is_slides(key, it):
-        want = words(title)
+        want, part = words(title), part_no(title)
         best, score = None, 0.0
         for k, e in idx.items():
             if not k.startswith("lecture-slides"):
+                continue
+            theirs = part_no(e["title"])
+            if part and theirs:
+                if part == theirs:
+                    return k
                 continue
             got = words(e["title"])
             s = len(want & got) / max(1, len(want))
@@ -138,6 +178,8 @@ def ascii(s: str) -> str:
 
 
 def to_bibtex(key: str, it: dict) -> str:
+    if it.get("_bibtex"):
+        return ascii(it["_bibtex"]) + "\n"
     kind = {"paper-conference": "inproceedings", "article-journal": "article",
             "book": "book", "chapter": "incollection"}.get(it.get("type", ""), "misc")
     names = []

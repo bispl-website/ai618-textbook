@@ -171,13 +171,47 @@ def uncommitted() -> set[str]:
     return out
 
 
+DUPLICATE = re.compile(r"Duplicate identifier '([^']+)'")
+
+
+def defined_in(label: str) -> list[str]:
+    """Chapter stems whose source defines `label` ({#label} or a cell's label:)."""
+    pat = re.compile(r"\{#" + re.escape(label) + r"[\s}]|^\s*#\|\s*label:\s*" + re.escape(label) + r"\s*$",
+                     re.M)
+    return sorted(f.stem for f in (REPO / "chapters").glob("*.qmd")
+                  if pat.search(f.read_text(encoding="utf-8", errors="replace")))
+
+
 def not_this_push(items: list[str], chapter: str | None) -> tuple[list[str], list[str]]:
-    """Split blocking items into this push's and other unpushed chapters'."""
+    """Split blocking items into this push's and other unpushed chapters'.
+
+    A duplicate identifier names no chapter (pandoc reports a line of the whole
+    book), so it is traced to the chapters that define the label: when only an
+    uncommitted other chapter makes it a duplicate, the push does not carry it.
+    On 2026-12-12 lecture 18's publish was refused for `sec-recall` and
+    `sec-toy`, which lecture 19's draft (ch20, uncommitted) took from ch07 and
+    ch12."""
     if not chapter:
         return items, []
     others = uncommitted() - {chapter}
-    keep, aside = [], []
+    keep, aside, seen = [], [], set()
     for b in items:
+        d = DUPLICATE.search(b)
+        if d:
+            label = d.group(1)
+            if label in seen:                 # the HTML pass and the PDF pass report it twice
+                continue
+            seen.add(label)
+            where = defined_in(label)
+            pushed = [w for w in where if w not in others]
+            if len(where) > 1 and len(pushed) < 2:
+                late = [w for w in where if w in others]
+                aside.append(f"chapters/{late[0]}.qmd: defines `#{label}`, which "
+                             f"{', '.join(w + '.qmd' for w in where if w != late[0])} also define(s); "
+                             "rename it in this chapter (chapter_fix.py --prefix)")
+            else:
+                keep.append(f"{b} (defined in {', '.join(w + '.qmd' for w in where) or 'no chapter source'})")
+            continue
         m = re.match(r"(?:chapters/)?(ch\d+)\.(?:qmd|html)\b", b)
         (aside if m and m.group(1) in others else keep).append(b)
     return keep, aside

@@ -22,6 +22,9 @@ judgement and every time cost an editor a dozen turns:
   the one that does not announce itself: Quarto resolves a duplicate `@eq-dsm`
   to one of the two definitions, silently, and the chapter that loses is
   usually the earlier one. Chapter 14 arrived with thirteen such labels.
+  This chapter's are renamed with its own name (`sec-ch19-reverse`); one
+  defined twice inside the chapter -- two merged notes each had it -- keeps
+  its name at the first definition and the later ones become `-2`, `-3`.
 * citation keys the notes defined for themselves (`@cm`, `@slides`), which
   this book does not -- Quarto renders each as `[?]` and exits 0. They are
   pointed at the book's own key for the same work, or added to
@@ -34,8 +37,8 @@ judgement and every time cost an editor a dozen turns:
 
 None of that needs an editor and none of it needs a model. Default is a dry
 run; `--apply` writes. Anything the script cannot do without a decision --
-which prefix to rename a clashing label with, which notes actually fed the
-merge -- it refuses rather than guesses, and says what to pass.
+which notes actually fed the merge -- it refuses rather than guesses, and
+says what to pass.
 
 Usage:
     python scripts/chapter_fix.py --lecture 14
@@ -137,12 +140,21 @@ def credit_line(base: str, materials: list[str], who: dict[str, str],
 
 
 def other_labels(target: Path) -> dict[str, str]:
-    """Every crossref label defined by a chapter other than this one."""
+    """Every crossref label defined by a chapter other than this one, as
+    committed: another lecture's draft in the working tree is not in the book
+    yet, and when it is published its own pass renames what it shares with
+    this one (2026-12-12: lecture 19's draft took sec-recall from ch07)."""
+    import subprocess
     out: dict[str, str] = {}
     for qmd in sorted((REPO / "chapters").glob("*.qmd")) + [REPO / "index.qmd"]:
         if not qmd.exists() or qmd.resolve() == target.resolve():
             continue
-        for kind, rest in LABEL_DEF.findall(qmd.read_text(encoding="utf-8")):
+        rel = qmd.relative_to(REPO).as_posix()
+        got = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=REPO,
+                             capture_output=True, text=True)
+        if got.returncode != 0:
+            continue                      # not committed: not in the book yet
+        for kind, rest in LABEL_DEF.findall(got.stdout):
             out.setdefault(f"{kind}-{rest}", qmd.name)
     return out
 
@@ -158,6 +170,48 @@ def rename_labels(text: str, labels: list[str], prefix: str) -> tuple[str, int]:
     return text, n
 
 
+LABEL_AT = re.compile(r"\{#((?:" + "|".join(KINDS) + r")-[A-Za-z0-9_-]+)")
+
+
+def dedupe_labels(text: str) -> tuple[str, list[str]]:
+    """A label defined twice in one chapter -- two merged notes each had their
+    own `{#eq-elbo}` -- keeps its name at the first definition; the later ones
+    become `eq-elbo-2`, `eq-elbo-3`, and every `@eq-elbo` points to the
+    definition above it (one before any points to the first). Quarto would
+    otherwise resolve them all to one, silently. Returns the text and a line
+    per label for the report."""
+    defs: dict[str, list[int]] = {}
+    for m in LABEL_AT.finditer(text):
+        defs.setdefault(m.group(1), []).append(m.start())
+    taken = set(defs)
+    edits: list[tuple[int, int, str]] = []
+    said: list[str] = []
+    for label, at in defs.items():
+        if len(at) < 2:
+            continue
+        names = [label]
+        k = 2
+        for _ in at[1:]:
+            while f"{label}-{k}" in taken:
+                k += 1
+            names.append(f"{label}-{k}")
+            taken.add(names[-1])
+        for p, name in zip(at[1:], names[1:]):
+            edits.append((p + 2, p + 2 + len(label), name))
+        refs = 0
+        for m in re.finditer(r"@" + re.escape(label) + r"(?![\w-])", text):
+            i = max([j for j, p in enumerate(at) if p < m.start()], default=0)
+            if i:
+                edits.append((m.start() + 1, m.end(), names[i]))
+            refs += 1
+        said.append(f"`#{label}` was defined {len(at)} times in this chapter: the later "
+                    f"one(s) are now {', '.join('#' + n for n in names[1:])}, and each of its "
+                    f"{refs} reference(s) points to the definition above it -- read them")
+    for a, b, name in sorted(edits, reverse=True):
+        text = text[:a] + name + text[b:]
+    return text, said
+
+
 def main() -> int:  # noqa: C901  (a checklist; splitting it hides the order)
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -165,7 +219,8 @@ def main() -> int:  # noqa: C901  (a checklist; splitting it hides the order)
     ap.add_argument("--scribe-repo", default="../ai618-scribe-2026f",
                     help="checkout holding roster.yml and the notes' figures")
     ap.add_argument("--prefix", help="rename clashing labels with this prefix, "
-                                     "e.g. --prefix reflow gives eq-reflow-dsm")
+                                     "e.g. --prefix reflow gives eq-reflow-dsm "
+                                     "(default: the chapter's name, e.g. ch19)")
     ap.add_argument("--base", help="GitHub login of the note the chapter is built on")
     ap.add_argument("--materials", default="",
                     help="comma-separated logins whose material was folded in")
@@ -286,21 +341,21 @@ def main() -> int:  # noqa: C901  (a checklist; splitting it hides the order)
                                 "chapter; at the top it reads as a byline")
 
     # 5. label clashes -------------------------------------------------------
+    # inside the chapter first: two merged notes that each defined {#eq-elbo}
+    text, twice = dedupe_labels(text)
+    fixed += twice
+    # then with the book: this chapter's label is renamed, the published one
+    # keeps its name. Without --prefix the chapter's own name is the prefix
+    # (ch19 gives sec-ch19-reverse), as the board passes it.
+    prefix = args.prefix or chapter.stem
     mine = {f"{k_}-{r}" for k_, r in LABEL_DEF.findall(text)}
     theirs = other_labels(chapter)
     clashes = sorted(mine & set(theirs))
     if clashes:
-        if args.prefix:
-            text, n = rename_labels(text, clashes, args.prefix)
-            fixed.append(f"renamed {len(clashes)} clashing label(s) with "
-                         f"'{args.prefix}' ({n} occurrences)")
-        else:
-            where = ", ".join(f"{c} (also in {theirs[c]})" for c in clashes[:6])
-            blocking.append(
-                f"{len(clashes)} label(s) are already defined elsewhere in the "
-                f"book: {where}{' ...' if len(clashes) > 6 else ''}. Quarto "
-                "resolves a duplicate silently, so one of the two chapters "
-                "loses its reference. Pass --prefix to rename this chapter's.")
+        text, n = rename_labels(text, clashes, prefix)
+        where = ", ".join(f"{c} ({theirs[c]})" for c in clashes[:6])
+        fixed.append(f"renamed {len(clashes)} label(s) another chapter also defines, with "
+                     f"'{prefix}' ({n} occurrences): {where}{' ...' if len(clashes) > 6 else ''}")
 
     # 6. citation keys ------------------------------------------------------
     bib_at = REPO / "references.bib"

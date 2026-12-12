@@ -1,10 +1,847 @@
 ---
-title: "Discrete Flow Matching"
+title: "Continuous-Time Discrete Diffusion, Score Entropy, and Masked Diffusion"
 ---
 
-::: {.callout-note}
-## Not yet written
-Lecture 18 of AI618, given 2026-11-19. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
+
+<!--
+Lecture 18 of AI618 (2026-11-19), taught from `Part 7 - Discrete
+Diffusion_v10.pptx` slides 21-44.
+
+Built on the scribe note of Dongha Lim, with the materials from Hyeongjun Yun,
+Juhyeong Kim.
+
+Written at stage 5 on 2026-12-12 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+## Overview {#sec-dlm-overview}
+
+Text is a sequence of tokens from a finite vocabulary. We cannot add a small Gaussian noise to a token, so the diffusion models of the earlier chapters do not apply directly. The previous part of the deck introduced D3PM [@austin2021], which replaces Gaussian noise by a Markov chain with a fixed number of steps $T$ on the vocabulary. This lecture covers Parts II and III of the discrete diffusion deck [@lecture-slides-discrete] and does two things.
+
+**Part II** moves D3PM to continuous time. The forward process becomes a continuous-time Markov chain (CTMC) with a rate matrix [@campbell2022]. We show that the reverse process is again a CTMC, and that its rates need only one unknown quantity: the probability ratio $p_t(y)/p_t(x)$. This ratio is the discrete version of the score and is called the *concrete score* [@meng2022concrete]. SEDD [@lou2024] learns it with the *denoising score entropy* loss, which is the continuous-time ELBO written for a ratio model.
+
+**Part III** specializes to absorbing (mask) noise. MD4 [@shi2024md4] and MDLM [@sahoo2024mdlm] show that the ELBO then becomes a weighted masked cross-entropy, which is BERT training [@devlin2019] with a random mask ratio and a time-dependent weight. We also show that MD4 and SEDD are the same model with two output parameterizations.
+
+The main chain of results is
+
+$$
+\begin{aligned}
+&\text{CTMC forward}\;\to\;\text{reverse rate}\;\to\;\text{concrete score}\\
+&\quad\to\;\text{continuous-time ELBO}\;\to\;\text{score entropy}\;\to\;\text{masked cross-entropy}.
+\end{aligned}
+$$
+
+## Notation {#sec-dlm-notation}
+
+| Symbol | Meaning |
+|:---|:---|
+| $N$ (Part II), $K$ (Part III) | vocabulary size, not counting the mask token |
+| $[\mathrm{M}]$, $m$, $e_m$ | mask token, its index, and its one-hot vector |
+| $L$ | sentence length; $x=(x^1,\dots,x^L)$ |
+| $x_0$, $x_t$ | clean data and noisy state at time $t$ |
+| $p_t$ | marginal distribution at time $t$, written as a row vector |
+| $p_{t\mid 0}(y\mid x_0)$ | forward marginal from time $0$ to time $t$ |
+| $Q_t(x,y)$ | forward rate of the jump $x\to y$ at time $t$ |
+| $\bar Q_t(x,y)$ | reverse rate of the jump $x\to y$ at time $t$ |
+| $\sigma(t)$, $\bar\sigma(t)$ | noise rate and total noise $\bar\sigma(t)=\int_0^t\sigma(u)\,du$ |
+| $\alpha_t$ | probability that a token is still clean at time $t$; $\alpha_t=e^{-\bar\sigma(t)}$ |
+| $s_\theta(x,t)_y$ | ratio model (SEDD), an estimate of $p_t(y)/p_t(x)$ |
+| $\mu_\theta(x_t,t)$ | denoiser (MD4), an estimate of $p(x_0\mid x_t)$; called $x_\theta$ in MDLM |
+| $\mathbf{1}$ | all-ones column vector |
+
+: Notation used in this note. {#tbl-dlm-notation}
+
+Three conventions are important. First, $Q(x,y)$ is the rate of the jump *from* $x$ *to* $y$, so rows are indexed by the current state and distributions are row vectors that multiply $Q$ from the left. Second, Part II uses time $t\in[0,T]$ with the noise level $\bar\sigma(t)$, and Part III uses $t\in[0,1]$ with $\alpha_t$. They are linked by $\alpha_t=e^{-\bar\sigma(t)}$, and we use this link several times. Third, a caveat for cross-reading: @lou2024 writes column vectors, $dp_t/dt=Q_tp_t$ with columns summing to zero, so its $Q_t(y,x)$ is the rate of $x\to y$ and any formula quoted from it is transposed here.
+
+## From discrete steps to continuous time {#sec-ctmc}
+
+### Rate matrices and the forward equation {#sec-ctmc-rate}
+
+D3PM has a fixed number of steps. Step $t$ uses a transition matrix $Q_t$ whose entry $[Q_t]_{xy}=P(x_t=y\mid x_{t-1}=x)$ is a probability, so
+
+$$
+p_t=p_{t-1}Q_t,\qquad p_{t\mid 0}(\cdot\mid x_0)=\delta_{x_0}Q_1Q_2\cdots Q_t ,
+$$ {#eq-ctmc-d3pm}
+
+where $\delta_{x_0}$ is the one-hot row vector of $x_0$. In continuous time we describe what happens in a short interval $\Delta t$ instead.
+
+::: {#def-ctmc-rate}
+## Rate matrix and CTMC
+
+A matrix $Q_t$ is a *rate matrix* if its off-diagonal entries are non-negative and every row sums to zero, so $Q_t(x,x)=-\sum_{y\neq x}Q_t(x,y)$. A process $x_t$ is a continuous-time Markov chain with rate matrix $Q_t$ if
+
+$$
+P(x_{t+\Delta t}=y\mid x_t=x)=\delta_{xy}+Q_t(x,y)\,\Delta t+o(\Delta t).
+$$ {#eq-ctmc-def}
 :::
+
+A rate is a probability per unit time. In a short interval $\Delta t$ the chain jumps from $x$ to $y$ with probability about $Q_t(x,y)\Delta t$ and stays with probability about $1-\sum_{y\neq x}Q_t(x,y)\Delta t$. The row-sum condition makes these probabilities add up to one.
+
+We now derive the evolution of the marginal. By the law of total probability and @eq-ctmc-def,
+
+$$
+p_{t+\Delta t}(y)=\sum_x p_t(x)\bigl[\delta_{xy}+Q_t(x,y)\Delta t+o(\Delta t)\bigr]
+=p_t(y)+\Delta t\sum_x p_t(x)Q_t(x,y)+o(\Delta t).
+$$
+
+Move $p_t(y)$ to the left, divide by $\Delta t$, and let $\Delta t\to0$:
+
+$$
+\frac{dp_t}{dt}=p_t\,Q_t .
+$$ {#eq-ctmc-kfe}
+
+This is the Kolmogorov forward equation. It is the continuous-time version of $p_t=p_{t-1}Q_t$. It is also the discrete analogue of the continuity equation of flow models. Written per state, $\tfrac{d}{dt}p_t(y)=\sum_{x\neq y}\bigl[p_t(x)Q_t(x,y)-p_t(y)Q_t(y,x)\bigr]$: probability flowing into $y$ minus probability flowing out, with the rate matrix in the place of the velocity field. The second form follows from the first because $Q_t(y,y)=-\sum_{x\neq y}Q_t(y,x)$.
+
+The lecture uses a fixed matrix $Q$ scaled by a scalar noise rate, $Q_t=\sigma(t)Q$. Then the matrices at different times commute, and @eq-ctmc-kfe is solved by a matrix exponential. Let $\bar\sigma(t)=\int_0^t\sigma(u)\,du$ and check the claim $p_t=p_0\exp(\bar\sigma(t)Q)$: its derivative is $p_0\exp(\bar\sigma(t)Q)\,\sigma(t)Q=p_tQ_t$, and it equals $p_0$ at $t=0$. Starting from a one-hot $p_0=\delta_{x_0}$ gives the closed-form forward marginal
+
+$$
+p_{t\mid 0}(\cdot\mid x_0)=\delta_{x_0}\exp\bigl(\bar\sigma(t)\,Q\bigr).
+$$ {#eq-ctmc-marginal}
+
+This is also the limit of the D3PM product in @eq-ctmc-d3pm. If we cut $[0,t]$ into steps of size $\Delta t$ and use the one-step matrices $I+\sigma(t_k)Q\,\Delta t$, then $\prod_k(I+\sigma(t_k)Q\Delta t)\to\exp(\bar\sigma(t)Q)$ as $\Delta t\to0$, in the same way as $(1+a/n)^n\to e^a$.
+
+**Why continuous time?** The model is trained for all $t$ at once, so the number and the size of the sampling steps can be chosen after training. The noise schedule is also reduced to one scalar function $\bar\sigma(t)$.
+
+### Two forward processes {#sec-ctmc-two}
+
+SEDD uses two choices of $Q$ [@lou2024]. For $N=3$ they are
+
+$$
+Q^{\text{absorb}}=\begin{pmatrix}-1&0&0&1\\0&-1&0&1\\0&0&-1&1\\0&0&0&0\end{pmatrix},
+\qquad
+Q^{\text{uniform}}=\begin{pmatrix}-\tfrac23&\tfrac13&\tfrac13\\ \tfrac13&-\tfrac23&\tfrac13\\ \tfrac13&\tfrac13&-\tfrac23\end{pmatrix}.
+$$
+
+In the absorbing matrix the last row and column belong to $[\mathrm{M}]$. Every token jumps to $[\mathrm{M}]$ at rate $1$, and the zero last row says that $[\mathrm{M}]$ never leaves. In the uniform matrix, $Q=\tfrac1N\mathbf{1}\mathbf{1}^\top-I$, so a token jumps to a uniformly random token. In compact form,
+
+$$
+Q^{\text{absorb}}=\mathbf{1}e_m^\top-I,\qquad Q^{\text{uniform}}=\tfrac1N\mathbf{1}\mathbf{1}^\top-I .
+$$ {#eq-ctmc-twoq}
+
+Both have the form $Q=P-I$ with a matrix $P$ that satisfies $P^2=P$. Indeed $(\mathbf{1}e_m^\top)(\mathbf{1}e_m^\top)=\mathbf{1}(e_m^\top\mathbf{1})e_m^\top=\mathbf{1}e_m^\top$ and $(\tfrac1N\mathbf{1}\mathbf{1}^\top)^2=\tfrac1{N^2}\mathbf{1}(\mathbf{1}^\top\mathbf{1})\mathbf{1}^\top=\tfrac1N\mathbf{1}\mathbf{1}^\top$. This is enough to compute the matrix exponential by hand.
+
+::: {#lem-ctmc-exp}
+## Matrix exponential of $Q=P-I$
+
+If $P^2=P$ and $Q=P-I$, then for every real number $a$,
+
+$$
+\exp(aQ)=e^{-a}I+(1-e^{-a})P .
+$$ {#eq-ctmc-exp}
+:::
+
+::: {.proof}
+We have $Q^2=P^2-2P+I=I-P=-Q$, and so $Q^k=(-1)^{k-1}Q$ for all $k\ge1$. The power series gives
+
+$$
+\exp(aQ)=I+\sum_{k\ge1}\frac{a^k}{k!}Q^k=I+Q\sum_{k\ge1}\frac{(-1)^{k-1}a^k}{k!}=I+(1-e^{-a})Q .
+$$
+
+Replace $Q$ by $P-I$ to get @eq-ctmc-exp.
+:::
+
+Put $a=\bar\sigma(t)$ and read row $x_0$ of @eq-ctmc-exp. For absorbing noise, $P=\mathbf{1}e_m^\top$ has a one in column $m$ of every row, so
+
+$$
+p_{t\mid 0}(x_0\mid x_0)=e^{-\bar\sigma(t)},\qquad p_{t\mid 0}(\mathrm{M}\mid x_0)=1-e^{-\bar\sigma(t)} .
+$$ {#eq-ctmc-absorb}
+
+For uniform noise, every entry of $P$ is $1/N$, so
+
+$$
+p_{t\mid 0}(y\mid x_0)=e^{-\bar\sigma(t)}\,\delta_{x_0y}+\bigl(1-e^{-\bar\sigma(t)}\bigr)\frac1N .
+$$ {#eq-ctmc-uniform}
+
+In both cases $e^{-\bar\sigma(t)}$ plays the role of $\alpha_t$ in Gaussian diffusion, and we write $\alpha_t=e^{-\bar\sigma(t)}$. For absorbing noise it is the probability that the token has not been hit by noise up to time $t$. For uniform noise it is only the probability that the token has not been redrawn: a redrawn token can land on $x_0$ again, so the probability that $x_t=x_0$ is the larger diagonal entry $e^{-\bar\sigma(t)}+(1-e^{-\bar\sigma(t)})/N$ of @eq-ctmc-uniform. @fig-forward-marginals compares the two closed forms with a numerical matrix exponential.
+
+![Forward marginals $p_{t\mid 0}(\cdot\mid x_0)$ as a function of the total noise $\bar\sigma(t)$ for $N=4$. Lines are the closed forms of @eq-ctmc-absorb and @eq-ctmc-uniform. Dots are entries of a numerically computed $\exp(\bar\sigma Q)$. (a) Absorbing noise: the mass moves from $x_0$ to the mask token and never to another clean token. (b) Uniform noise: all tokens converge to probability $1/N$.](figures/lec18/donghalim7-forward-marginals.png){#fig-forward-marginals width="95%"}
+
+**Sentences.** A noisy sentence of length $L$ has $N^L$ possible states with uniform noise and $(N+1)^L$ with absorbing noise, and a rate matrix of that size cannot be stored. The forward process therefore noises each token independently with the token-level matrix $Q^{\text{tok}}$. Two tokens jump in the same interval $\Delta t$ with probability $O(\Delta t^2)$, so the sentence-level rate is
+
+$$
+Q_t(x,y)=\begin{cases}Q_t^{\text{tok}}(x^i,y^i)&\text{if }x\text{ and }y\text{ differ only at position }i,\\[2pt] 0&\text{if they differ at two or more positions.}\end{cases}
+$$ {#eq-ctmc-seq}
+
+Only the neighbours of $x$ that differ in one token can have a non-zero rate. Because tokens are independent, the forward marginal factorizes, $p_{t\mid 0}(x\mid x_0)=\prod_i p_{t\mid 0}(x^i\mid x_0^i)$.
+
+**One shot to any time.** Training needs a sample of $x_t$ for a random $t$. We do not simulate the chain. We sample every token directly from @eq-ctmc-absorb or @eq-ctmc-uniform.
+
+## Running the chain backward {#sec-ch19-reverse}
+
+### The reverse rate {#sec-reverse-rate}
+
+Generation runs the chain from $t=T$ back to $t=0$. The reverse process is also a CTMC, and we can compute its rates with Bayes' rule over one short interval.
+
+::: {#prp-reverse-rate}
+## Reverse rate
+
+Let $x_t$ be a CTMC with rate matrix $Q_t$ and marginals $p_t$. The time-reversed process is a CTMC, and its rate for the jump $x\to y$ at time $t$ is
+
+$$
+\bar Q_t(x,y)=Q_t(y,x)\,\frac{p_t(y)}{p_t(x)}\qquad(y\neq x).
+$$ {#eq-reverse-rate}
+:::
+
+::: {.proof}
+For $y\neq x$, Bayes' rule gives
+
+$$
+P(x_{t-\Delta t}=y\mid x_t=x)=\frac{P(x_t=x\mid x_{t-\Delta t}=y)\,p_{t-\Delta t}(y)}{p_t(x)} .
+$$
+
+The first factor in the numerator is a forward jump $y\to x$, which by @eq-ctmc-def equals $Q_{t-\Delta t}(y,x)\Delta t+o(\Delta t)$. The second factor is $p_t(y)+O(\Delta t)$. Their product is $Q_t(y,x)\,p_t(y)\,\Delta t+o(\Delta t)$ when $Q_t$ is continuous in $t$. So
+
+$$
+P(x_{t-\Delta t}=y\mid x_t=x)=Q_t(y,x)\frac{p_t(y)}{p_t(x)}\,\Delta t+o(\Delta t),
+$$
+
+and the coefficient of $\Delta t$ is the reverse rate by @def-ctmc-rate.
+:::
+
+In words: reverse rate $=$ forward rate in the opposite direction $\times$ probability ratio. The two factors have different status.
+
+* $Q_t(y,x)$ is known, because we designed the forward process.
+* $p_t(y)/p_t(x)$ depends on the data distribution and must be learned.
+* Only states $y$ with $Q_t(y,x)>0$ can be reached backward from $x$.
+
+**Flux balance.** Multiplying @eq-reverse-rate through by $p_t(x)$ gives $p_t(x)\,\bar Q_t(x,y)=p_t(y)\,Q_t(y,x)$ for $y\neq x$: the reverse flow along $x\to y$ equals the forward flow along $y\to x$. The lecturer called this a probability-conservation law. It also shows that $\bar Q_t$ carries the marginals $p_t$ backward in time.
+
+This is the discrete analogue of the reverse SDE, which needs the score $\nabla\log p_t(x)$. The reverse CTMC needs the ratios $p_t(y)/p_t(x)$.
+
+**Absorbing example.** Take one token position. If $x=[\mathrm{M}]$, every clean token $y$ has forward rate $Q_t(y,\mathrm{M})=\sigma(t)>0$, so the mask can be unmasked to any token. If $x$ is a clean token, no other state jumps into it: a different clean token $y$ only jumps to $[\mathrm{M}]$, and $[\mathrm{M}]$ never leaves. Hence $Q_t(y,x)=0$ for all $y\neq x$, and a clean token never changes in the reverse process.
+
+### The concrete score {#sec-concrete}
+
+::: {#def-concrete}
+## Concrete score
+
+The concrete score of $p_t$ at $x$ is the vector of ratios
+
+$$
+s(x,t)_y=\frac{p_t(y)}{p_t(x)},\qquad y\neq x .
+$$ {#eq-concrete}
+:::
+
+@meng2022concrete define the concrete score as $p(y)/p(x)-1$. We follow SEDD and the lecture and use the ratio itself, which differs only by the constant $1$.
+
+The name "score" is justified by a first-order expansion. If $p$ were a smooth density and $y$ were close to $x$, then
+
+$$
+\frac{p(y)}{p(x)}=\exp\bigl(\log p(y)-\log p(x)\bigr)\approx1+\nabla_x\log p(x)\cdot(y-x)\qquad(y\to x),
+$$
+
+so the ratio carries the same information as the gradient of $\log p$. In a discrete space there is no gradient, and the ratio itself is the natural object. For a sentence, $y$ ranges over the neighbours of $x$ that differ in one token (@eq-ctmc-seq), so the network outputs an $L\times N$ table of ratios.
+
+The next identity is the bridge between the ratio view and the denoising view.
+
+::: {#prp-concrete-posterior}
+## The ratio is a posterior average of a known ratio
+
+Let $p_t(x)>0$, and assume that every clean $x_0$ with $p_0(x_0)>0$ that can produce $y$ can also produce $x$: $p_{t\mid 0}(y\mid x_0)>0$ implies $p_{t\mid 0}(x\mid x_0)>0$. Then
+
+$$
+\frac{p_t(y)}{p_t(x)}=\sum_{x_0}\frac{p_{t\mid 0}(y\mid x_0)}{p_{t\mid 0}(x\mid x_0)}\;p_{0\mid t}(x_0\mid x),
+$$ {#eq-concrete-posterior}
+
+where the sum is over $x_0$ with $p_{t\mid 0}(x\mid x_0)>0$ and $p_{0\mid t}(x_0\mid x)=p_0(x_0)\,p_{t\mid 0}(x\mid x_0)/p_t(x)$ is the posterior of the clean data.
+:::
+
+::: {.proof}
+Insert the posterior on the right-hand side. The factor $p_{t\mid 0}(x\mid x_0)$ cancels:
+
+$$
+\sum_{x_0}\frac{p_{t\mid 0}(y\mid x_0)}{p_{t\mid 0}(x\mid x_0)}\cdot\frac{p_0(x_0)\,p_{t\mid 0}(x\mid x_0)}{p_t(x)}=\frac{1}{p_t(x)}\sum_{x_0}p_0(x_0)\,p_{t\mid 0}(y\mid x_0)=\frac{p_t(y)}{p_t(x)} .
+$$
+
+The sums run over $x_0$ with $p_{t\mid 0}(x\mid x_0)>0$. The last step needs the assumption: the marginal $p_t(y)$ is a sum over all $x_0$, and the terms that we left out have $p_0(x_0)\,p_{t\mid 0}(y\mid x_0)=0$ by the assumption, so nothing is lost. Without the assumption the right-hand side would be smaller than the ratio. The assumption holds in the two cases that we use: for uniform noise all forward probabilities are positive when $t>0$, and for absorbing noise with $x$ masked at one position and $y$ the same sentence with a clean token there, every $x_0$ that produces $y$ also produces $x$.
+:::
+
+The first factor in @eq-concrete-posterior is known from the forward process. The second factor is a denoiser: it answers "which $x_0$ produced $x$?".
+
+::: {#exm-concrete-one}
+## One token, absorbing noise
+
+Let $p_0=(0.5,0.3,0.2)$ on tokens $1,2,3$ and $\alpha_t=e^{-\bar\sigma}=0.4$. *Direct computation:* $p_t(2)=0.3\cdot0.4=0.12$ and $p_t(\mathrm{M})=1-0.4=0.6$, so $p_t(2)/p_t(\mathrm{M})=0.2$. *With @eq-concrete-posterior:* the known ratio $p_{t\mid 0}(2\mid x_0)/p_{t\mid 0}(\mathrm{M}\mid x_0)$ is $0.4/0.6$ for $x_0=2$ and $0$ otherwise. The posterior is $p(x_0=2\mid\mathrm{M})=0.3\cdot0.6/0.6=0.3$. The product is $\tfrac23\cdot0.3=0.2$, the same value. So the ratio is a forward constant times a denoiser output.
+:::
+
+The example generalizes to sentences, and the result is used again in @sec-md4-sedd.
+
+::: {#prp-concrete-masked}
+## Concrete score of a masked sentence
+
+Consider absorbing noise with $\alpha_t=e^{-\bar\sigma(t)}$. Let $x$ be a sentence whose position $n$ is masked, and let $x^{(n)\leftarrow y}$ be the same sentence with a clean token $y$ at position $n$. Then
+
+$$
+\frac{p_t\bigl(x^{(n)\leftarrow y}\bigr)}{p_t(x)}=\frac{\alpha_t}{1-\alpha_t}\;p\bigl(x_0^{(n)}=y\mid x_t=x\bigr),
+$$ {#eq-concrete-masked}
+
+and the posterior $p(x_0^{(n)}=y\mid x_t=x)$ equals $p_0(x_0^{(n)}=y\mid\text{visible tokens of }x)$. In particular it does not depend on $t$.
+:::
+
+::: {.proof}
+Let $V$ be the set of visible positions of $x$ and let $k$ be the number of masked positions. A clean sentence $x_0$ can produce $x$ only if it agrees with $x$ on $V$. Each visible token was kept (probability $\alpha_t$) and each masked token was masked (probability $1-\alpha_t$), so
+
+$$
+p_t(x)=\sum_{x_0:\,x_0^V=x^V}p_0(x_0)\,\alpha_t^{|V|}(1-\alpha_t)^k=\alpha_t^{|V|}(1-\alpha_t)^k\,p_0(x^V),
+$$
+
+where $p_0(x^V)$ is the data marginal of the visible tokens. The neighbour $x^{(n)\leftarrow y}$ has one more visible token and one less mask, so $p_t(x^{(n)\leftarrow y})=\alpha_t^{|V|+1}(1-\alpha_t)^{k-1}\,p_0(x^V,x_0^{(n)}=y)$. Dividing,
+
+$$
+\frac{p_t(x^{(n)\leftarrow y})}{p_t(x)}=\frac{\alpha_t}{1-\alpha_t}\cdot\frac{p_0(x^V,x_0^{(n)}=y)}{p_0(x^V)}=\frac{\alpha_t}{1-\alpha_t}\,p_0\bigl(x_0^{(n)}=y\mid x^V\bigr).
+$$
+
+For the posterior, Bayes' rule gives $p(x_0^{(n)}=y\mid x_t=x)=\alpha_t^{|V|}(1-\alpha_t)^k\,p_0(x^V,x_0^{(n)}=y)/p_t(x)$. The powers of $\alpha_t$ cancel and leave $p_0(x_0^{(n)}=y\mid x^V)$.
+:::
+
+@prp-concrete-posterior gives two ways to parameterize the network (@tbl-param).
+
+| Parameterization | Network output | Used by |
+|:---|:---|:---|
+| Ratio | $s_\theta(x,t)_y\approx p_t(y)/p_t(x)$ | SEDD |
+| Denoiser | $p_\theta(x_0\mid x)$, plugged into @eq-concrete-posterior | D3PM, MD4, MDLM, LLaDA |
+
+: Two parameterizations of the reverse process. {#tbl-param}
+
+## Training objective: the continuous-time ELBO {#sec-elbo}
+
+We now derive a loss for a model of the reverse rates. The idea is to take the D3PM ELBO, which is a sum of KL divergences between the true reverse step and the model reverse step, and let the step size go to zero [@campbell2022].
+
+**Setup.** Cut $[0,T]$ into steps of size $\Delta t$. As in DDPM, the negative log-likelihood is bounded by
+
+$$
+-\log p_\theta(x_0)\le\mathbb{E}_q\Bigl[\sum_{t}\mathrm{KL}\bigl(q(x_{t-\Delta t}\mid x_t,x_0)\,\Vert\,p_\theta(x_{t-\Delta t}\mid x_t)\bigr)\Bigr]+C,
+$$ {#eq-elbo-discrete}
+
+where $C$ collects the terms that do not depend on $\theta$ (the prior term at $t=T$). Fix a step and the current state $x_t=x$.
+
+*True reverse step given $x_0$.* The proof of @prp-reverse-rate also works when everything is conditioned on $x_0$, because the forward chain is Markov. So $q$ jumps to $y\neq x$ with probability $r(y)\Delta t$, where
+
+$$
+r(y)=Q_t(y,x)\,\frac{p_{t\mid 0}(y\mid x_0)}{p_{t\mid 0}(x\mid x_0)} ,
+$$ {#eq-elbo-r}
+
+and it stays with probability $1-r_{\text{tot}}\Delta t$, where $r_{\text{tot}}=\sum_{y\neq x}r(y)$.
+
+*Model reverse step.* The model jumps to $y$ with probability $\hat r(y)\Delta t$ and stays with probability $1-\hat r_{\text{tot}}\Delta t$.
+
+All statements are up to $o(\Delta t)$. The KL divergence of one step has a "jump" part and a "stay" part.
+
+**Jump part.** For each $y\neq x$ the term is $q\log(q/p)$ with $q=r\Delta t$ and $p=\hat r\Delta t$. The factor $\Delta t$ cancels inside the logarithm:
+
+$$
+\sum_{y\neq x}r(y)\Delta t\,\log\frac{r(y)\Delta t}{\hat r(y)\Delta t}=\Delta t\sum_{y\neq x}r(y)\log\frac{r(y)}{\hat r(y)} .
+$$
+
+**Stay part.** Here we use $\log(1-a\Delta t)=-a\Delta t+O(\Delta t^2)$:
+
+$$
+(1-r_{\text{tot}}\Delta t)\log\frac{1-r_{\text{tot}}\Delta t}{1-\hat r_{\text{tot}}\Delta t}=(1-r_{\text{tot}}\Delta t)(\hat r_{\text{tot}}-r_{\text{tot}})\Delta t+O(\Delta t^2)=\Delta t\sum_{y\neq x}\bigl(\hat r(y)-r(y)\bigr)+O(\Delta t^2).
+$$
+
+The stay part says that the event "nothing happened" must also be explained by the model: a model with very large rates is penalized because it predicts jumps that do not occur.
+
+**Add and take the limit.** The sum of both parts is
+
+$$
+\mathrm{KL}=\Delta t\sum_{y\neq x}\Bigl(\hat r(y)-r(y)\log\hat r(y)+\underbrace{r(y)\log r(y)-r(y)}_{\text{independent of }\theta}\Bigr)+O(\Delta t^2).
+$$ {#eq-elbo-onestep}
+
+There are $T/\Delta t$ steps, so the $O(\Delta t^2)$ errors add up to $O(\Delta t)$ and vanish in the limit. The sum over steps becomes an integral, and the expectation over $x_t$ becomes an expectation over $x\sim p_{t\mid 0}(\cdot\mid x_0)$:
+
+$$
+-\log p_\theta(x_0)\le\int_0^T\mathbb{E}_{x\sim p_{t\mid 0}(\cdot\mid x_0)}\Bigl[\sum_{y\neq x}\bigl(\hat r(y)-r(y)\log\hat r(y)\bigr)\Bigr]dt+C .
+$$ {#eq-elbo-ct}
+
+This is the continuous-time ELBO, written as an upper bound on the negative log-likelihood (a negative ELBO). The equivalent "denoising" form appears in @lou2024 and @zhao2024informed.
+
+**Why the optimum is the true reverse rate.** The function $\hat r\mapsto\hat r-r\log\hat r$ has derivative $1-r/\hat r$ and positive second derivative $r/\hat r^2$, so it is minimized at $\hat r=r$. It is the negative log-likelihood of a Poisson model with rate $\hat r$ when the observed rate is $r$. The target $r$ in @eq-elbo-r uses the known $x_0$, but the model sees only $x$. Since the loss is linear in $r$, the average over $x_0$ given $x$ replaces $r(y)$ by its posterior mean, and by @prp-concrete-posterior
+
+$$
+\mathbb{E}_{x_0\sim p_{0\mid t}(\cdot\mid x)}\bigl[r(y)\bigr]=Q_t(y,x)\sum_{x_0}\frac{p_{t\mid 0}(y\mid x_0)}{p_{t\mid 0}(x\mid x_0)}p_{0\mid t}(x_0\mid x)=Q_t(y,x)\frac{p_t(y)}{p_t(x)}=\bar Q_t(x,y).
+$$
+
+So the minimizer of @eq-elbo-ct is exactly the true reverse rate of @eq-reverse-rate. This is the same mechanism as in denoising score matching: a conditional target that is easy to compute averages to the marginal quantity we want.
+
+## SEDD: score entropy discrete diffusion {#sec-sedd}
+
+### Denoising score entropy {#sec-sedd-dse}
+
+SEDD [@lou2024] uses the ratio parameterization. The model rate is the forward rate times the learned ratio,
+
+$$
+\hat r(y)=Q_t(y,x)\,s_\theta(x,t)_y ,
+$$
+
+and by @eq-elbo-r the target rate is $r(y)=Q_t(y,x)\rho_y$ with the known target ratio
+
+$$
+\rho_y=\frac{p_{t\mid 0}(y\mid x_0)}{p_{t\mid 0}(x\mid x_0)} .
+$$ {#eq-sedd-rho}
+
+Substitute into one term of @eq-elbo-ct and write $Q=Q_t(y,x)$, $s=s_\theta(x,t)_y$:
+
+$$
+\hat r-r\log\hat r=Q\,s-Q\rho\log(Qs)=Q\bigl(s-\rho\log s\bigr)-Q\rho\log Q .
+$$
+
+The last term does not depend on $\theta$. We drop it and add another constant $Q\,K(\rho)$ with $K(a)=a(\log a-1)$. The result is the *denoising score entropy* (DSE) loss:
+
+$$
+\mathcal{L}_{\text{DSE}}=\int_0^T\mathbb{E}_{x_0,\;x\sim p_{t\mid 0}(\cdot\mid x_0)}\Bigl[\sum_{y\neq x}Q_t(y,x)\bigl(s_\theta(x,t)_y-\rho_y\log s_\theta(x,t)_y+K(\rho_y)\bigr)\Bigr]dt .
+$$ {#eq-sedd-dse}
+
+::: {#prp-sedd-shape}
+## Shape of the score entropy term
+
+For $\rho>0$ the function $\ell(s)=s-\rho\log s+K(\rho)$ on $s>0$ is convex, non-negative, and zero exactly at $s=\rho$. For $\rho=0$, with $K(0)=0$, it is $\ell(s)=s$.
+:::
+
+::: {.proof}
+$\ell'(s)=1-\rho/s$ and $\ell''(s)=\rho/s^2>0$, so $\ell$ is convex with its unique minimum at $s=\rho$. The minimum value is $\rho-\rho\log\rho+\rho(\log\rho-1)=0$.
+:::
+
+Four remarks follow from this (see @fig-score-entropy).
+
+* **$K(\rho)$** does not depend on $\theta$. It only shifts the minimum value to zero.
+* **Why not $(s-\rho)^2$?** Ratios are positive and span many orders of magnitude. A squared error does not keep $s$ positive and treats an error of $0.1$ the same at $\rho=0.01$ and at $\rho=100$. The score entropy term goes to infinity as $s\to0$ when $\rho>0$, so it keeps $s$ positive, and it equals the ELBO up to a constant, so it gives a likelihood bound.
+* **Why "denoising"?** The target $\rho_y$ uses the known $x_0$. Averaged over $x_0$ given $x$ it becomes the true ratio (@prp-concrete-posterior), so the optimum is $s_\theta(x,t)_y=p_t(y)/p_t(x)$. This is the argument at the end of @sec-elbo.
+* **Weights.** The weights $Q_t(y,x)$ come from the forward rates. A neighbour $y$ that cannot jump to $x$ in the forward process gets weight zero.
+
+![(a) The score entropy term $s-\rho\log s+K(\rho)$ for three targets. It is convex and zero at $s=\rho$; for $\rho=0$ it is the line $s$, which pushes the output to zero. (b) Comparison with the squared error for $\rho=2/3$. The squared error is finite at $s\le0$, where $s$ is no longer a valid ratio, while the score entropy term diverges as $s\to0$.](figures/lec18/donghalim7-score-entropy.png){#fig-score-entropy width="95%"}
+
+### Training with absorbing noise {#sec-sedd-train}
+
+With absorbing noise, one training step of SEDD is short (Algorithm 1 of @lou2024 in our notation):
+
+```
+1. x0 ~ data,  t ~ U(0, T)
+2. keep each token w.p. exp(-sigma_bar(t)), else set it to [M]
+3. network: N ratios s_theta(x_t, t)[i, y] for every position i
+4. loss = DSE summed over the [M] positions
+```
+
+We now compute what the loss in step 4 is. Let $\alpha=e^{-\bar\sigma(t)}$ and look at the neighbours of $x=x_t$.
+
+*Unmasked position.* A neighbour $y$ that changes a visible token has $Q_t(y,x)=0$, as shown in @sec-reverse-rate. It contributes nothing.
+
+*Masked position $i$.* The neighbour with clean token $y$ at position $i$ has $Q_t(y,x)=\sigma(t)$. For the target, all other positions are equal in $x$ and in the neighbour, so their factors cancel in @eq-sedd-rho, and only position $i$ remains:
+
+$$
+\rho_y=\frac{p_{t\mid 0}(y\mid x_0^i)}{p_{t\mid 0}(\mathrm{M}\mid x_0^i)}=\begin{cases}\dfrac{\alpha}{1-\alpha}&\text{if }y=x_0^i,\\[6pt] 0&\text{otherwise.}\end{cases}
+$$ {#eq-sedd-rho-abs}
+
+Write $\rho=\alpha/(1-\alpha)$. Since $K(0)=0$, the loss at a masked position $i$ is
+
+$$
+\sigma(t)\Bigl[\sum_{y}s_\theta(x_t,t)_{i,y}-\rho\,\log s_\theta(x_t,t)_{i,x_0^i}+K(\rho)\Bigr].
+$$ {#eq-sedd-loss-abs}
+
+The first term pushes all ratios down. The second term pushes the ratio of the true token up. Together they push the ratio of the true token to $\rho$ and all other ratios to zero, for this one sample.
+
+::: {#exm-sedd-cat}
+## From score entropy to the masked loss
+
+Let $x_0=$ "The cat sat on" and $\alpha=0.4$, and suppose the sample is $x_t=$ "The [M] sat [M]". We apply @eq-sedd-dse neighbour by neighbour at position 2.
+
+| Neighbour $y$ | $Q_t(y,x)$ | $\rho_y$ | Loss term |
+|:---|:---|:---|:---|
+| "A [M] sat [M]" | $0$ | -- | vanishes |
+| "The cat sat [M]" | $\sigma(t)$ | $0.4/0.6=2/3$ | $s-\tfrac23\log s+K$ |
+| "The dog sat [M]" | $\sigma(t)$ | $0$ | $s$ |
+| "The hat sat [M]" | $\sigma(t)$ | $0$ | $s$ |
+
+: Loss terms for the neighbours of "The [M] sat [M]". {#tbl-sedd-cat}
+
+The first row changes a visible token: "A" can never turn into "The" in the forward process, so the weight is zero. In the other rows only the original token has $\rho>0$. Here $K=K(2/3)=\tfrac23(\log\tfrac23-1)\approx-0.94$ is a constant. The loss pushes $s_{\text{cat}}$ up to $2/3$ and every other $s_y$ down to $0$.
+:::
+
+**Many samples, same context.** A single sample pushes the ratio of the true token to $\rho$. But the same context appears in training with different clean tokens. Suppose "The [M] sat ..." came from "cat" in $60\%$ of the cases and from "dog" in $40\%$. Averaging @eq-sedd-loss-abs over $x_0$ gives, for each $y$, the term $s_y-\rho\,p(x_0^i=y\mid\text{context})\log s_y$, which is minimized at
+
+$$
+s_y=\frac{\alpha}{1-\alpha}\,p(x_0^i=y\mid\text{context}):\qquad s_{\text{cat}}=\tfrac23\cdot0.6=0.40,\quad s_{\text{dog}}=\tfrac23\cdot0.4\approx0.27 .
+$$
+
+This is exactly the concrete score of @prp-concrete-masked. @fig-dse-average checks it numerically.
+
+![The averaged loss recovers the concrete score. The context "The [M] sat ..." comes from "cat" with probability $0.6$ and from "dog" with probability $0.4$; $\rho=2/3$. (a) Expected loss term for each candidate token as a function of its ratio $s_y$ (shifted so that the minimum is zero). The minima are at $0.40$ and $0.27$. (b) Stochastic gradient descent on the single-sample loss of @eq-sedd-loss-abs, which sees one sampled $x_0$ per step, fluctuates around the same values and sends $s_{\text{hat}}$ to zero.](figures/lec18/donghalim7-dse-average.png){#fig-dse-average width="95%"}
+
+**Link to the masked cross-entropy.** The optimum has the form $s_y=\rho\cdot(\text{a probability vector})$. So we can build this structure into the model: $s_\theta(x_t,t)_{i,y}=\rho\,\mu_\theta(x_t,t)_{i,y}$ with a softmax output $\mu_\theta$. Then $\sum_ys_y=\rho$ is constant and @eq-sedd-loss-abs becomes
+
+$$
+\sigma(t)\bigl[\rho-\rho\log\bigl(\rho\,\mu_\theta[x_0^i]\bigr)+\rho\log\rho-\rho\bigr]=-\sigma(t)\,\frac{\alpha}{1-\alpha}\,\log\mu_\theta(x_t,t)_{i,x_0^i} .
+$$ {#eq-sedd-to-ce}
+
+All constants cancel, and what is left is a weighted cross-entropy at the masked positions. In @exm-sedd-cat this is $-\tfrac23\log\operatorname{softmax}(\text{cat})$ times $\sigma(t)$. We will meet this loss again as the MD4 and MDLM objective in @sec-md4-loss.
+
+**Uniform noise.** The collapse onto the masked positions is special to absorbing noise. Under uniform noise the target ratio $\rho_y$ of @eq-sedd-rho is nonzero for every neighbour, because by @eq-ctmc-uniform every forward probability $p_{t\mid 0}(y\mid x_0^i)$ is positive for $t>0$. The DSE sum of @eq-sedd-dse then runs over all positions and all neighbours, not only the masked ones, which is one reason uniform noise is harder to train.
+
+### Sampling: Euler steps and discrete Tweedie {#sec-sedd-sampling}
+
+After training we replace the true ratio in @eq-reverse-rate by $s_\theta$ and run the reverse chain from $x_T$ (all masks, or uniform random tokens) to $x_0$. The lecture gives two samplers.
+
+**Option 1: Euler.** We use the definition of a rate directly. For each position $i$ and each $y\neq x_t^i$,
+
+$$
+P\bigl(x_{t-\Delta t}^i=y\mid x_t\bigr)=\Delta t\;Q_t(y,x_t^i)\;s_\theta(x_t,t)_{i,y},
+$$ {#eq-sedd-euler}
+
+and the token stays with the remaining probability. Each token jumps independently with a probability proportional to its reverse rate. This is a first-order method. It is accurate only when $\Delta t$ is small, so it needs many steps.
+
+**Option 2: discrete Tweedie.** The forward marginal has a closed form, so we can invert the noise exactly for one token.
+
+::: {#thm-sedd-tweedie}
+## Discrete Tweedie step
+
+Consider one token with forward process $Q_t=\sigma(t)Q$ and let $\Delta\sigma=\bar\sigma(t)-\bar\sigma(t-\Delta t)$. Let $s(x,t)=p_t(\cdot)/p_t(x)$ be the exact ratio vector, with entry $1$ at $x$. Then
+
+$$
+P(x_{t-\Delta t}=y\mid x_t=x)=\bigl[s(x,t)\,e^{-\Delta\sigma Q}\bigr]_y\cdot\bigl[e^{\Delta\sigma Q}\bigr]_{y,x} .
+$$ {#eq-sedd-tweedie}
+:::
+
+::: {.proof}
+By @eq-ctmc-marginal applied between the two times, $p_t=p_{t-\Delta t}\,e^{\Delta\sigma Q}$, and the transition probability from $y$ at time $t-\Delta t$ to $x$ at time $t$ is $[e^{\Delta\sigma Q}]_{y,x}$. A matrix exponential is always invertible, so $p_{t-\Delta t}=p_t\,e^{-\Delta\sigma Q}$. Bayes' rule gives
+
+$$
+P(x_{t-\Delta t}=y\mid x_t=x)=\frac{p_{t-\Delta t}(y)\,[e^{\Delta\sigma Q}]_{y,x}}{p_t(x)}=\Bigl[\frac{p_t}{p_t(x)}\,e^{-\Delta\sigma Q}\Bigr]_y\,[e^{\Delta\sigma Q}]_{y,x},
+$$
+
+and $p_t/p_t(x)$ is the ratio vector $s(x,t)$.
+:::
+
+The step undoes only the noise $\Delta\sigma$ added between the two times, and it is exact for every step size. The idea is the same as in Tweedie's formula for Gaussian noise [@efron2011]: the learned score gives the posterior of a cleaner variable in closed form. For a sentence, SEDD applies @eq-sedd-tweedie to every position in parallel with $s_\theta$ in place of $s$ (Theorem 4.1 of @lou2024). This parallel update treats the positions as independent within one step, as in $\tau$-leaping, so for sentences the step is no longer exact, and more steps still give better samples.
+
+**Absorbing case.** We evaluate @eq-sedd-tweedie for $x=[\mathrm{M}]$. Let $a=e^{-\Delta\sigma}=\alpha_t/\alpha_{t-\Delta t}$ and $P=\mathbf{1}e_m^\top$. By @lem-ctmc-exp,
+
+$$
+e^{\Delta\sigma Q}=aI+(1-a)P,\qquad e^{-\Delta\sigma Q}=\tfrac1aI+\bigl(1-\tfrac1a\bigr)P .
+$$
+
+For a clean token $y$, the matrix $P$ has a zero in column $y$, so $[s\,e^{-\Delta\sigma Q}]_y=s_y/a$ and $[e^{\Delta\sigma Q}]_{y,\mathrm{M}}=1-a$. With $s_y=\tfrac{\alpha_t}{1-\alpha_t}p_\theta(y\mid x_t)$ from @prp-concrete-masked,
+
+$$
+P\bigl([\mathrm{M}]\to y\bigr)=\frac{1-a}{a}\,s_y=\frac{\alpha_{t-\Delta t}-\alpha_t}{\alpha_t}\cdot\frac{\alpha_t}{1-\alpha_t}\,p_\theta(y\mid x_t)=\frac{\alpha_{t-\Delta t}-\alpha_t}{1-\alpha_t}\,p_\theta(y\mid x_t).
+$$ {#eq-sedd-tweedie-abs}
+
+Summing over $y$, the mask is revealed with probability $(\alpha_{t-\Delta t}-\alpha_t)/(1-\alpha_t)$ and stays with probability $(1-\alpha_{t-\Delta t})/(1-\alpha_t)$. This is exactly the MD4 and MDLM unmasking rule that we derive in a different way in @sec-md4-reverse.
+
+@fig-euler-tweedie compares the two samplers on one token with the exact ratio. The Tweedie step reproduces $p_0$ to machine precision for any number of steps, and the Euler error decreases like one over the number of steps.
+
+![Euler versus discrete Tweedie on a single token with the exact concrete score (uniform noise, $N=3$, $p_0=(0.5,0.3,0.2)$, $\bar\sigma(T)=5$). Both samplers start from the exact forward marginal $p_T$. The distribution is propagated exactly through the reverse steps, without sampling error, and compared with $p_0$ in total variation. The plot starts at 4 steps, because with fewer steps the Euler update gives negative probabilities. The Euler error is first order in the step size. The Tweedie step is exact up to floating-point error.](figures/lec18/donghalim7-euler-vs-tweedie.png){#fig-euler-tweedie width="60%"}
+
+### Part II at a glance {#sec-sedd-summary}
+
+| | Gaussian diffusion | Continuous-time discrete diffusion |
+|:---|:---|:---|
+| Forward process | SDE $dx=f\,dt+g\,dW$ | CTMC with rate matrix $Q_t=\sigma(t)Q$ |
+| Marginal $p_{t\mid 0}$ | Gaussian $\mathcal{N}(\bar\alpha_tx_0,\sigma_t^2I)$ | $\delta_{x_0}\exp(\bar\sigma(t)Q)$, per token |
+| Reverse process | drift contains $\nabla\log p_t(x)$ | rate $Q_t(y,x)\,p_t(y)/p_t(x)$ |
+| What is learned | score $\nabla\log p_t$ | concrete score $p_t(y)/p_t(x)$, or $p_\theta(x_0\mid x)$ |
+| Training loss | denoising score matching | denoising score entropy $s-\rho\log s+K(\rho)$ |
+| Sampling | Euler--Maruyama, Tweedie | Euler, discrete Tweedie ($\tau$-leaping) |
+
+: Gaussian diffusion and continuous-time discrete diffusion side by side. {#tbl-gauss-discrete}
+
+## Masked diffusion models {#sec-mdm}
+
+### Absorbing versus uniform noise {#sec-mdm-two}
+
+Almost every discrete diffusion model corrupts tokens in one of the two ways of @sec-ctmc-two. Part III writes the marginals with $\alpha_t$ and the one-hot vector $x_0$; $\mathrm{Cat}(\cdot;\pi)$ is the categorical distribution with probability vector $\pi$. @tbl-absorb-uniform compares the two.
+
+| | Absorbing (mask) noise | Uniform noise |
+|:---|:---|:---|
+| Forward marginal | $\mathrm{Cat}(\alpha_tx_0+(1-\alpha_t)e_m)$ | $\mathrm{Cat}(\alpha_tx_0+(1-\alpha_t)\mathbf{1}/K)$ |
+| A noisy token is | $[\mathrm{M}]$; once masked it stays masked | a random token; it can keep changing |
+| Reverse step | unmask; a decoded token is fixed (no self-correction) | any token can be revised (self-correction is possible) |
+| Training loss | weighted masked cross-entropy (MD4, MDLM); simple and stable | full ELBO over all positions (UDLM, Duo); harder to train |
+| Quality and speed | best perplexity so far; needs many steps | gap is closing; Duo enables few-step sampling through the Gaussian duality |
+| Examples | D3PM-absorb, SEDD-absorb, MD4, MDLM, LLaDA, Dream, Seed Diffusion | D3PM-uniform, SEDD-uniform, UDLM, Duo |
+
+: The two noise processes of discrete diffusion. UDLM is @schiff2025udlm and Duo is @sahoo2025duo. {#tbl-absorb-uniform}
+
+**Why uniform noise can self-correct.** The table's "self-correction is possible" cell is easiest to see on one token with $N=2$. Take $p_0=(0.8,0.2)$ and $\alpha_t=e^{-\bar\sigma}=0.4$. By @eq-ctmc-uniform the noisy marginal is $p_t=0.4\,p_0+0.6\,(\tfrac12,\tfrac12)=(0.62,0.38)$, and the uniform forward rate is $Q_t(y,x)=\sigma(t)/N=\sigma(t)/2$ for $y\neq x$. The reverse rate @eq-reverse-rate is then $\bar Q_t(1,2)=\tfrac{\sigma}{2}\cdot\tfrac{0.38}{0.62}=0.306\,\sigma$ and $\bar Q_t(2,1)=\tfrac{\sigma}{2}\cdot\tfrac{0.62}{0.38}=0.816\,\sigma$. Both directions carry a positive rate, so a token that has already been decoded can still jump to the other value---unlike absorbing noise, where a clean token has zero reverse rate and is fixed once revealed (@sec-reverse-rate).
+
+The rest of the lecture is about absorbing noise, where the ELBO becomes very simple.
+
+### MD4: the forward process {#sec-md4-forward}
+
+MD4 [@shi2024md4] starts in discrete time with $T$ steps. Step $i$ keeps a token with probability $1-\beta_i$ and masks it with probability $\beta_i$:
+
+$$
+Q_i=(1-\beta_i)I+\beta_i\,\mathbf{1}e_m^\top .
+$$ {#eq-md4-qi}
+
+Row $x$ of $Q_i$ says: stay at $x$ with probability $1-\beta_i$, move to $[\mathrm{M}]$ with probability $\beta_i$. The $[\mathrm{M}]$ row is $e_m^\top$, so the mask never leaves (absorbing).
+
+::: {#lem-md4-product}
+## Many steps
+
+Let $\alpha_i=\prod_{j=1}^i(1-\beta_j)$. Then
+
+$$
+\bar Q_i=Q_1Q_2\cdots Q_i=\alpha_iI+(1-\alpha_i)\,\mathbf{1}e_m^\top .
+$$ {#eq-md4-product}
+:::
+
+::: {.proof}
+By induction. The case $i=1$ is @eq-md4-qi. Assume the claim for $i$ and write $P=\mathbf{1}e_m^\top$, with $P^2=P$:
+
+$$
+\bar Q_iQ_{i+1}=\bigl[\alpha_iI+(1-\alpha_i)P\bigr]\bigl[(1-\beta_{i+1})I+\beta_{i+1}P\bigr]=\alpha_i(1-\beta_{i+1})I+\bigl[\alpha_i\beta_{i+1}+(1-\alpha_i)\bigr]P .
+$$
+
+The coefficient of $I$ is $\alpha_{i+1}$, and the coefficient of $P$ is $1-\alpha_i(1-\beta_{i+1})=1-\alpha_{i+1}$.
+:::
+
+Only one thing matters after many steps: whether the token has never been masked so far. This has probability $\alpha_i$, the product of the keep probabilities.
+
+**Continuous limit.** Put $\beta_i=\beta(t_i)/T$ with $t_i=i/T$. Then $\log\alpha_i=\sum_{j\le i}\log(1-\beta(t_j)/T)\to-\int_0^t\beta(u)\,du$ as $T\to\infty$, so
+
+$$
+\alpha_t=\exp\Bigl(-\int_0^t\beta(u)\,du\Bigr),\qquad\beta(t)=-\frac{\alpha_t'}{\alpha_t} .
+$$ {#eq-md4-alpha}
+
+This agrees with Part II: $\beta(t)$ is the noise rate $\sigma(t)$ and $\alpha_t=e^{-\bar\sigma(t)}$. Reading row $x_0$ of @eq-md4-product gives the forward marginal, for each token independently:
+
+$$
+q(x_t\mid x_0)=\mathrm{Cat}\bigl(x_t;\;\alpha_tx_0+(1-\alpha_t)e_m\bigr).
+$$ {#eq-md4-marginal}
+
+Read it as: keep the token with probability $\alpha_t$, replace it by $[\mathrm{M}]$ with probability $1-\alpha_t$. The same computation between two times $s$ and $t$ with $s$ earlier than $t$ gives the transition $q(x_t\mid x_s)$: a token that is clean at time $s$ is still clean at time $t$ with probability $\alpha_t/\alpha_s$.
+
+::: {#exm-md4-schedule}
+## Linear schedule
+
+The lecture uses $\alpha_t=1-t$ on $t\in[0,1]$. With four steps at $t=0.25,0.5,0.75,1$, the per-step mask probabilities must grow: $\beta=\tfrac14,\tfrac13,\tfrac12,1$ gives $\alpha=\tfrac34,\ \tfrac34\cdot\tfrac23=\tfrac12,\ \tfrac12\cdot\tfrac12=\tfrac14,\ \tfrac14\cdot0=0$. In continuous time, $\beta(t)=-\alpha_t'/\alpha_t=1/(1-t)$. Panel (a) of @fig-masking shows one sample path for "The cat sat on".
+:::
+
+![(a) One sample of the absorbing forward process with the linear schedule $\alpha_t=1-t$. Each token is kept with probability $\alpha_t$; a masked token stays masked. (b) The three cases of the reverse step from time $t$ to an earlier time $s$ when the clean token $x_0$ is known (@prp-md4-posterior).](figures/lec18/donghalim7-masking-forward-reverse.png){#fig-masking width="100%"}
+
+### The reverse step: when is a mask revealed? {#sec-md4-reverse}
+
+We go back from time $t$ to an earlier time $s$, so $\alpha_s>\alpha_t$, and first assume that the clean token $x_0$ is known.
+
+::: {#prp-md4-posterior}
+## Reverse posterior of masked diffusion
+
+For one token with clean value $x_0$ and times $s$ earlier than $t$:
+
+1. If $x_t$ is a clean token, then $x_s=x_t$ with probability $1$.
+2. If $x_t=m$, then $x_s=x_0$ with probability $\dfrac{\alpha_s-\alpha_t}{1-\alpha_t}$.
+3. If $x_t=m$, then $x_s=m$ with probability $\dfrac{1-\alpha_s}{1-\alpha_t}$.
+:::
+
+::: {.proof}
+*Case 1.* A mask never leaves, so a token that is clean at time $t$ was clean at every earlier time, and a clean token never changes its value. Hence $x_s=x_t=x_0$.
+
+*Case 2.* By Bayes' rule,
+
+$$
+q(x_s=x_0\mid x_t=m,x_0)=\frac{q(x_t=m\mid x_s=x_0)\,q(x_s=x_0\mid x_0)}{q(x_t=m\mid x_0)} .
+$$
+
+The token survived until $s$ with probability $\alpha_s$. Given that, it is masked in $(s,t]$ with probability $1-\alpha_t/\alpha_s$. It is masked by time $t$ with probability $1-\alpha_t$. So
+
+$$
+q(x_s=x_0\mid x_t=m,x_0)=\frac{\alpha_s\,(1-\alpha_t/\alpha_s)}{1-\alpha_t}=\frac{\alpha_s-\alpha_t}{1-\alpha_t} .
+$$
+
+*Case 3* is the complement: $1-\dfrac{\alpha_s-\alpha_t}{1-\alpha_t}=\dfrac{1-\alpha_s}{1-\alpha_t}$.
+:::
+
+In case 1, visible tokens never change, so there is no self-correction. In case 2, a mask that is revealed is always revealed as the true $x_0$. For example, with $\alpha_t=0.4$ and $\alpha_s=0.6$ the reveal probability is $0.2/0.6=1/3$ and the token stays masked with probability $0.4/0.6=2/3$. Panel (b) of @fig-masking shows the three cases. MD4 writes them in one line (Section 2 of @shi2024md4):
+
+$$
+q(x_s\mid x_t,x_0)=\mathrm{Cat}\bigl(x_s;\;\bar R^{x_0}(t,s)^\top x_t\bigr),\qquad\bar R^{x_0}(t,s)=I+\frac{\alpha_s-\alpha_t}{1-\alpha_t}\,e_m(x_0-e_m)^\top .
+$$ {#eq-md4-posterior}
+
+To check it, note that $e_m^\top x_t$ is $0$ for a clean $x_t$, which gives $x_s=x_t$, and is $1$ for $x_t=e_m$, which gives the probability vector $e_m+\tfrac{\alpha_s-\alpha_t}{1-\alpha_t}(x_0-e_m)$. The same posterior is used by MDLM and LLaDA.
+
+**The catch.** This posterior is exact, but it needs the clean token $x_0$. At generation time we do not have it. The only job of the network is to supply a guess of $x_0$.
+
+### The MD4 model and its loss {#sec-md4-loss}
+
+**Model.** MD4 plugs a guess of $x_0$ into the exact posterior:
+
+$$
+p_\theta(x_s\mid x_t)=q\bigl(x_s\mid x_t,\;x_0\leftarrow\mu_\theta(x_t,t)\bigr).
+$$ {#eq-md4-model}
+
+Here $\mu_\theta(x_t,t)$ is a softmax over the $K$ real tokens. It never predicts $[\mathrm{M}]$. Visible positions are copied, and only $[\mathrm{M}]$ positions need a prediction. Because @eq-md4-posterior is linear in $x_0$, replacing the one-hot $x_0$ by the probability vector $\mu_\theta$ gives a valid distribution: a mask is revealed with the same probability as before, and the revealed value is drawn from $\mu_\theta$.
+
+**One step: the KL is a cross-entropy.** Take $x_t=m$. Both distributions put mass $\tfrac{1-\alpha_s}{1-\alpha_t}$ on $[\mathrm{M}]$. They differ only in the reveal mass $c=\tfrac{\alpha_s-\alpha_t}{1-\alpha_t}$: $q$ puts all of it on $x_0$, and $p_\theta$ spreads it according to $\mu_\theta$. So
+
+$$
+\mathrm{KL}(q\,\Vert\,p_\theta)=c\,\log\frac{c}{c\,\mu_\theta(x_t,t)[x_0]}+\frac{1-\alpha_s}{1-\alpha_t}\log1=\frac{\alpha_s-\alpha_t}{1-\alpha_t}\cdot\bigl(-\log\mu_\theta(x_t,t)[x_0]\bigr).
+$$ {#eq-md4-kl}
+
+If $x_t$ is visible, both distributions are a point mass on $x_t$ and the KL is zero. For instance, with $\alpha_t=0.4$, $\alpha_s=0.6$ and $\mu_\theta[\text{cat}]=0.5$, the KL is $\tfrac13\cdot(-\log0.5)\approx0.23$. A perfect guess $\mu_\theta[\text{cat}]=1$ gives KL $=0$.
+
+**All steps.** Use $T$ steps with $s=t-1/T$. Then $\alpha_s-\alpha_t\approx-\alpha_t'/T$, and the sum over steps of @eq-md4-kl becomes an integral as $T\to\infty$. For a sentence, the forward process and the model both factorize over positions given $x_t$, so the KL terms of the masked positions add up:
+
+$$
+\mathcal{L}_\infty=\int_0^1\frac{-\alpha_t'}{1-\alpha_t}\;\mathbb{E}_{q(x_t\mid x_0)}\Bigl[\sum_{n:\,x_t^{(n)}=m}-\log\mu_\theta^{(n)}(x_t,t)\bigl[x_0^{(n)}\bigr]\Bigr]dt .
+$$ {#eq-md4-loss}
+
+When $\alpha_0=1$ and $\alpha_1=0$, the prior term and the reconstruction term of the ELBO vanish, and $-\log p_\theta(x_0)\le\mathcal{L}_\infty$ (Eq. 4 of @shi2024md4 and its multi-token form).
+
+**Reading the loss.**
+
+* $-\log\mu_\theta[x_0]$ at $[\mathrm{M}]$ positions is the masked language model loss of BERT.
+* $t\sim U(0,1)$ gives a random mask ratio $1-\alpha_t$. BERT uses a fixed ratio of about $15\%$.
+* The weight $-\alpha_t'/(1-\alpha_t)$ equals $1/t$ for $\alpha_t=1-t$. At large $t$ there are many masks, and each gets a small weight.
+* There are no extra terms. $\mathcal{L}_\infty$ is the negative ELBO: $-\mathcal{L}_\infty$ is a lower bound on $\log p_\theta(x_0)$, so the model is a likelihood model.
+
+**Same loss from Part II.** Compare with @eq-sedd-to-ce: the SEDD loss with $s_\theta=\tfrac{\alpha}{1-\alpha}\mu_\theta$ has the weight $\sigma(t)\tfrac{\alpha_t}{1-\alpha_t}$. Since $\alpha_t=e^{-\bar\sigma(t)}$ gives $\alpha_t'=-\sigma(t)\alpha_t$, this weight is $-\alpha_t'/(1-\alpha_t)$. So @eq-md4-loss is the denoising score entropy under the denoiser parameterization.
+
+::: {#exm-md4-step}
+## One training step and one sampling step
+
+*Training at $t=0.6$ ($\alpha_t=0.4$).* Let $x_0=$ "The cat sat on" and $x_t=$ "The [M] sat [M]". Suppose the model outputs $\mu_\theta=(\text{cat }0.5,\ \text{dog }0.3,\ \text{hat }0.2)$ at position 2 and $(\text{on }0.8,\ \text{in }0.2)$ at position 4. With $w(t)=1/t$,
+
+$$
+\mathcal{L}=\tfrac1t\bigl(-\log0.5-\log0.8\bigr)=1.67\times(0.69+0.22)\approx1.53 .
+$$
+
+"The" and "sat" are visible and contribute nothing.
+
+*Sampling from $t=0.6$ to $s=0.4$ ($\alpha_s=0.6$).* Each $[\mathrm{M}]$ is revealed with probability $(0.6-0.4)/(1-0.4)=1/3$, and a revealed value is drawn from $\mu_\theta$. Some possible outcomes $x_s$ are:
+
+| $x_s$ | Probability |
+|:---|:---|
+| "The [M] sat [M]" | $(2/3)^2\approx0.44$ |
+| "The cat sat [M]" | $\tfrac13\cdot0.5\cdot\tfrac23\approx0.11$ |
+| "The dog sat on" | $\tfrac13\cdot0.3\cdot\tfrac13\cdot0.8\approx0.03$ |
+
+: Some outcomes of one sampling step. {#tbl-md4-step}
+
+Revealed tokens stay fixed until $t=0$, so a wrong "dog" cannot be undone.
+
+*Link to SEDD.* The concrete score at the mask of position 2 is $s_{\text{cat}}=\tfrac{\alpha_t}{1-\alpha_t}\mu_\theta[\text{cat}]=\tfrac{0.4}{0.6}\cdot0.5\approx0.33$. The same network output serves both models.
+:::
+
+### MD4 = SEDD: one model, two parameterizations {#sec-md4-sedd}
+
+We can now state the link between Part II and Part III precisely. In the language of CTMCs, masking is
+
+$$
+Q(t)=\beta(t)\bigl(\mathbf{1}e_m^\top-I\bigr),\qquad\beta(t)=-\alpha_t'/\alpha_t ,
+$$ {#eq-md4-ctmc}
+
+that is, every token jumps to $[\mathrm{M}]$ at rate $\beta(t)$. This is $Q_t=\sigma(t)Q^{\text{absorb}}$ from @eq-ctmc-twoq with $\sigma=\beta$. The reverse rate given $x_0$ follows from @prp-reverse-rate, conditioned on $x_0$ as in @eq-elbo-r:
+
+$$
+R^{x_0}(t)_{m\to x_0}=\beta(t)\cdot\frac{q_t(x_0\mid x_0)}{q_t(m\mid x_0)}=\beta(t)\,\frac{\alpha_t}{1-\alpha_t}=\frac{-\alpha_t'}{1-\alpha_t} .
+$$ {#eq-md4-revrate}
+
+This is Lemma 2 of @shi2024md4, and it is the Part II formula "rate times probability ratio". It is also the weight in @eq-md4-loss: the loss weight is the rate at which masks are revealed. As a check, the reveal probability of @prp-md4-posterior over a short step is $(\alpha_{t-\Delta t}-\alpha_t)/(1-\alpha_t)\approx-\alpha_t'\Delta t/(1-\alpha_t)$, which is the rate @eq-md4-revrate times $\Delta t$.
+
+At a masked position $n$ of a sentence, @prp-concrete-masked gives the concrete score
+
+$$
+\frac{p_t\bigl(x_t^{(n)\leftarrow y}\bigr)}{p_t(x_t)}=\frac{\alpha_t}{1-\alpha_t}\,p\bigl(x_0^{(n)}=y\mid x_t\bigr),
+$$
+
+a known forward constant times the denoiser. @tbl-md4-sedd summarizes the correspondence.
+
+| | MD4 / MDLM | SEDD |
+|:---|:---|:---|
+| Output | $\mu_\theta\approx p(x_0\mid x_t)$ | $s_\theta\approx p_t(y)/p_t(x)$ |
+| Convert | $\mu_\theta=\tfrac{1-\alpha_t}{\alpha_t}\,s_\theta$ | $s_\theta=\tfrac{\alpha_t}{1-\alpha_t}\,\mu_\theta$ |
+| Loss | weighted cross-entropy, @eq-md4-loss | denoising score entropy, @eq-sedd-dse |
+| Bound | negative ELBO $\mathcal{L}_\infty$ | same bound when $s_\theta=\tfrac{\alpha_t}{1-\alpha_t}\mu_\theta$ (Section 5 of @shi2024md4) |
+| Output layer | softmax, sums to $1$ | positive, unnormalized |
+
+: MD4 and SEDD with absorbing noise are the same model with two parameterizations. {#tbl-md4-sedd}
+
+**Take-away.** With absorbing noise, predicting the clean token (MD4, MDLM) and estimating the concrete score (SEDD) are the same model up to the known factor $\alpha_t/(1-\alpha_t)$: if we set $s_\theta=\tfrac{\alpha_t}{1-\alpha_t}\mu_\theta$ with $\sum_y\mu_{\theta,y}=1$, the two losses are equal (@eq-sedd-to-ce). The statement needs this constraint. A general SEDD output is positive but not normalized, so dividing a trained $s_\theta$ by the factor does not have to give a probability vector. The softmax denoiser is simpler: it builds in the constraint $\sum_ys_y=\alpha_t/(1-\alpha_t)$ that the ratio model has to learn. It can even drop the time input, because by @prp-concrete-masked the posterior $p(x_0^{(n)}\mid x_t)$ does not depend on $t$; the mask pattern of $x_t$ already contains all the information. For these reasons later diffusion language models such as LLaDA [@nie2025llada] and Dream adopt the denoiser form.
+
+### MDLM: the same loss, reached from D3PM {#sec-mdlm}
+
+MDLM [@sahoo2024mdlm] reaches the same objective from the D3PM side, in three steps. It writes $z_t$ for the noisy sentence, $x$ for the clean one, $\ell$ for the position, and $\langle\cdot,\cdot\rangle$ for the inner product of two vectors.
+
+**1. Closed-form noise instead of matrix products.** D3PM samples $z_t^\ell\sim\mathrm{Cat}(\cdot\mid Q_0Q_1\cdots Q_{n(t)}\,x^\ell)$ with a product of transition matrices, which is slow and numerically unstable. (MDLM lets the matrices act on the column vector $x^\ell$; in our row convention of @eq-ctmc-d3pm this is the transposed product.) MDLM uses the closed form
+
+$$
+z_t^\ell\sim\mathrm{Cat}\bigl(\cdot\mid\alpha_tx^\ell+(1-\alpha_t)m\bigr),
+$$
+
+which is the MD4 forward marginal @eq-md4-marginal.
+
+**2. SUBS parameterization of the denoiser $x_\theta(z_t)$.** Two properties of the true posterior are built into the network output by substitution.
+
+* *Zero masking probability.* $x_\theta$ never outputs $[\mathrm{M}]$: $\langle x_\theta^\ell,m\rangle=0$. In practice the mask logit is set to $-\infty$ before the softmax.
+* *Carry-over unmasking.* If $z_t^\ell\neq[\mathrm{M}]$, the token is copied: $x_\theta^\ell=z_t^\ell$.
+
+These are case 1 of @prp-md4-posterior and the fact that a clean token is never a mask.
+
+**3. Each D3PM KL term becomes a weighted cross-entropy.** With SUBS, the computation of @eq-md4-kl applies to every KL term of the D3PM ELBO. In the continuous-time limit,
+
+$$
+\mathcal{L}_{\text{MDLM}}=\mathbb{E}_{q,t}\Bigl[\frac{-\alpha_t'}{1-\alpha_t}\sum_\ell-\log\bigl\langle x_\theta^\ell(z_t),\,x^\ell\bigr\rangle\Bigr].
+$$ {#eq-mdlm-loss}
+
+At a visible position, carry-over gives $x_\theta^\ell=x^\ell$, so $\log\langle x_\theta^\ell,x^\ell\rangle=\log1=0$. Only masked tokens count. Hence @eq-mdlm-loss is identical to the MD4 loss @eq-md4-loss under the renaming $z_t\leftrightarrow x_t$, $x\leftrightarrow x_0$, $x_\theta\leftrightarrow\mu_\theta$. MD4 and MDLM reached the same objective independently, and both appeared at NeurIPS 2024.
+
+**What MDLM adds.**
+
+* A tighter bound with lower variance than the discrete-time ELBO of D3PM.
+* Numerical stability: no matrix products and no logarithm of tiny ratios.
+* Caching: if no token is revealed in a sampling step, $z_s=z_t$, and since the denoiser needs no time input, the previous network output can be reused.
+* Semi-autoregressive generation of long text, block by block.
+
+### Masked diffusion in practice {#sec-mdm-practice}
+
+The whole method fits in a few lines.
+
+```
+Training (one step)
+  x0 ~ data,  t ~ U(0, 1)
+  x_t  <- mask each token with probability 1 - alpha_t
+  logits <- f_theta(x_t, t)              # bidirectional Transformer
+  loss <- w(t) * sum of CE(logits_n, x0_n) over masked positions n
+  w(t) = -alpha'_t / (1 - alpha_t)       # = 1/t when alpha_t = 1 - t
+```
+
+```
+Sampling (N steps)
+  x <- [M] [M] ... [M]
+  for t = 1, 1 - 1/N, ..., 1/N:          # s = t - 1/N
+      p <- softmax(f_theta(x, t))
+      for each [M] position n:
+          reveal with probability (alpha_s - alpha_t) / (1 - alpha_t)
+          if revealed: x_n ~ p_n, and x_n is then fixed
+  return x
+```
+
+The sampling loop is @prp-md4-posterior with the network guess in place of $x_0$, and it is also the absorbing Tweedie step @eq-sedd-tweedie-abs. In the last step $s=0$ and $\alpha_s=1$, so the reveal probability is $1$ and no mask is left. Within one step, several masks can be revealed at once, and their values are drawn independently from the per-position distributions $p_n$. If the denoiser were exact, this would be the only approximation in the sampler, and it is why fewer steps give lower quality.
+
+**LLaDA-style sampling.** Instead of revealing masks at random, LLaDA [@nie2025llada] reveals the $k$ most confident predictions in each step and keeps the rest masked (low-confidence remasking). Semi-autoregressive variants decode block by block.
+
+**BERT versus masked diffusion.** The network and the cross-entropy are the same as in BERT. Two changes turn a masked language model into a generative model (@tbl-bert).
+
+| | BERT (masked LM) | Masked diffusion (MD4 / MDLM) |
+|:---|:---|:---|
+| Corruption | mask about $15\%$ of tokens | mask each token w.p. $1-\alpha_t$, $t\sim U(0,1)$ |
+| Network | bidirectional Transformer | same (time input optional) |
+| Loss | CE at masked positions | CE at masked positions $\times\,(-\alpha_t')/(1-\alpha_t)$, which is $1/t$ for $\alpha_t=1-t$ |
+| What the loss is | a pretraining heuristic | a negative ELBO, so a likelihood bound |
+| Generation | -- | start all-$[\mathrm{M}]$; reveal w.p. $(\alpha_s-\alpha_t)/(1-\alpha_t)$, value from $\mu_\theta$ |
+| Link to Part II | -- | $\mu_\theta\times\alpha_t/(1-\alpha_t)$ is the SEDD concrete score |
+
+: BERT and masked diffusion. {#tbl-bert}
+
+## Summary {#sec-dlm-summary}
+
+* **Continuous time.** A CTMC with rate matrix $Q_t=\sigma(t)Q$ has the closed-form marginal $\delta_{x_0}\exp(\bar\sigma(t)Q)$. For absorbing and uniform noise, $Q=P-I$ with $P^2=P$, and the exponential is $e^{-\bar\sigma}I+(1-e^{-\bar\sigma})P$. The clean probability $\alpha_t=e^{-\bar\sigma(t)}$ is the only schedule parameter.
+* **Reverse process.** The reverse rate is the forward rate in the opposite direction times the ratio $p_t(y)/p_t(x)$. This ratio is the concrete score. It is a posterior average of a known forward ratio, so a ratio model and a denoiser carry the same information.
+* **Training.** The continuous-time negative ELBO is $\int\mathbb{E}[\sum_y(\hat r-r\log\hat r)]\,dt$. With a ratio model it is the denoising score entropy of SEDD. With absorbing noise and a softmax denoiser it is the weighted masked cross-entropy of MD4 and MDLM, with weight $-\alpha_t'/(1-\alpha_t)$.
+* **Sampling.** Euler steps use the reverse rates directly. The discrete Tweedie step inverts the noise of one token exactly. For absorbing noise it is the rule "reveal each mask with probability $(\alpha_s-\alpha_t)/(1-\alpha_t)$ and draw the value from the denoiser".
+* **One model.** With absorbing noise and $s_\theta=\tfrac{\alpha_t}{1-\alpha_t}\mu_\theta$, $\sum_y\mu_{\theta,y}=1$, SEDD, MD4 and MDLM train the same model. The model is BERT with a random mask ratio and the weight $-\alpha_t'/(1-\alpha_t)$, which is $1/t$ for the linear schedule, and this weight is what makes the loss a likelihood bound.
+
+---
+
+*Based on the scribe note of Dongha Lim, with the materials from Hyeongjun Yun. Edited by Jong Chul Ye.*

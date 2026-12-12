@@ -1,10 +1,1153 @@
 ---
-title: "Diffusion Language Models"
+title: "Discrete Diffusion II: Discrete Flow Matching, Kinetic-Optimal Paths, and Edit Flows"
 ---
 
-::: {.callout-note}
-## Not yet written
-Lecture 19 of AI618, given 2026-11-24. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
+
+<!--
+Lecture 19 of AI618 (2026-11-24), taught from `Part 7 - Discrete
+Diffusion_v10.pptx` slides 46-72.
+
+Built on the scribe note of Youngmin Kim, with the materials from Wonjung Kim,
+Moongi Choi.
+
+Written at stage 5 on 2026-12-12 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+## Overview
+
+The previous lecture built discrete diffusion from the diffusion side
+(Parts I--III of the deck [@lecture-slides-discrete]): a forward Markov chain that corrupts
+tokens (D3PM [@austin2021]), its continuous-time version with rate
+matrices and the concrete score (SEDD [@lou2024]), and the masked
+special case whose loss collapses to a weighted cross-entropy on the masked
+positions (MD4 [@shi2024md4], MDLM [@sahoo2024mdlm]). This lecture (slides
+46--72) builds the same kind of model from the *flow* side.
+
+In continuous flow matching we never write down a forward noising process.
+We pick a probability path between a source and the data, find a velocity
+that moves samples along that path, and regress a network onto it. Discrete
+Flow Matching (DFM) [@gat2024dfm] does the same for tokens. Two things
+change: a token cannot be "averaged", so the path interpolates
+*probabilities* instead of points, and a velocity becomes a *rate* of
+jumping from one token to another. Once this is set up, three facts follow,
+and they organize the lecture:
+
+1. With the simplest (mixture) path, the velocity is a known function of a
+   single learned object, the probability denoiser $p_{1|t}(x \mid X_t)$, so
+   training is a plain cross-entropy with *no time weight*
+   (@sec-dfm).
+2. Many velocities produce the same path. Choosing the one with the least
+   *kinetic energy* gives a closed-form velocity for *any* path, which
+   opens the door to paths that respect a distance between tokens, such as
+   pixel intensities (@sec-kinetic).
+3. Rates do not have to change one token in place; they can insert and
+   delete tokens, which gives variable-length generation (Edit Flows,
+   @sec-edit).
+
+The last part of the lecture (start of Part V) asks how to sample with far
+fewer steps than tokens: $\tau$-leaping and predictor--corrector
+(@sec-fast), with Diffusion Duality announced for the next lecture.
+
+After reading this note you should be able to derive the DFM velocity and
+loss from the mixture path, explain why the loss needs no time weighting,
+solve the kinetic-energy problem that defines kinetic-optimal velocities,
+and say what $\tau$-leaping and a corrector step buy and cost. A small
+runnable example (@sec-ch20-toy) shows the error that parallel token updates
+make and how one corrector step removes it.
+
+## Notation
+
+Time runs **the other way** from Parts I--III: here $t=0$ is the source
+(noise) and $t=1$ is the data, as in continuous flow matching. Slide 50
+makes the dictionary explicit: the scheduler $\kappa_t$ plays the role of
+$\alpha_{1-t}$ of masked diffusion.
+
+| Symbol | Meaning |
+|---|---|
+| $\mathcal{V}$ | vocabulary; $\mathbf{m}$ or [M] is the mask token |
+| $X_t = (X_t^1, \dots, X_t^D)$ | sequence of $D$ tokens at time $t \in [0,1]$ |
+| $x_0, x_1$ | source sample and data sample; $(X_0, X_1) \sim \pi$, a coupling |
+| $\kappa_t$ | scheduler, increasing from $\kappa_0 = 0$ to $\kappa_1 = 1$ |
+| $\delta_y(x)$ | 1 if $x = y$, else 0 |
+| $p_t(x)$, $\dot p_t(x)$ | probability of state $x$ at time $t$ and its time derivative |
+| $u_t(x, z)$ | probability velocity: rate of jumping from current state $z$ to $x$ |
+| $u_t^i(x^i, X_t)$ | rate for token $i$ to become $x^i$, given the whole sequence |
+| $p_{1\vert t}(x \vert X_t)$ | probability denoiser: posterior of a clean token given $X_t$ |
+| $j_t(z \to x)$ | probability flux through the "pipe" $z \to x$; $u_t(x,z) = j_t(z\to x)/p_t(z)$ |
+| $d(x, x_1)$, $\beta_t$ | distance between tokens and inverse temperature of a metric path |
+| $h$, $\tau$ | step size (Part IV uses $h$, Part V uses $\tau$) |
+| $R_t$, $\hat R_t$ | forward and reverse rate matrices of Part II (diffusion time) |
+| $[a]_+$ | $\max(a, 0)$ |
+
+## Recall: from diffusion to flows {#sec-ch20-recall}
+
+Slide 47 puts the two continuous pictures side by side. Continuous
+*diffusion* fixes a forward SDE $dx = f(x,t)\,dt + g(t)\,dw$ that turns
+data into noise, and generation runs the reverse SDE, which needs the score
+$\nabla_x \log p_t(x)$. Continuous *flows* skip the forward process. One
+chooses two endpoints, for instance $X_0$ from any prior we like and $X_1$
+from the data, and an interpolation between them,
+$$
+X_t = t X_1 + (1-t) X_0, \qquad u_t(x \mid x_0, x_1) = x_1 - x_0 ,
+$$
+the *conditional* velocity of one straight line. The *marginal* velocity
+$u_t(x) = \mathbb{E}[X_1 - X_0 \mid X_t = x]$ averages the conditional
+velocities of all lines passing through $x$; integrating it moves the
+source distribution onto the data distribution, and a network is trained
+to regress it [@lipman2023fm]. As the lecture recalled, repeating this with
+the learned coupling (rectified flow) straightens the paths further.
+
+Everything in this note is the discrete analogue of these three
+ingredients: a path between endpoints, a conditional velocity for a fixed
+pair of endpoints, and a marginal velocity obtained by averaging over the
+posterior of the endpoint.
+
+## Discrete flow matching {#sec-dfm}
+
+### Why a non-autoregressive model for code
+
+Slides 48--49 introduce DFM through its headline application. An
+autoregressive (AR) model is close to optimal for left-to-right language,
+but code is written differently: a programmer fixes the skeleton first
+(`def`, `while`, `if`/`else`, `return`) and fills in the details in
+between. Generating the middle of a program conditioned on both what comes
+before and what comes after (*infilling*) needs attention in both
+directions, which a discrete diffusion or flow model has and a causal AR
+model does not. Gat et al. scale DFM to 1.7B parameters and report 6.7%
+Pass@1 / 13.4% Pass@10 on HumanEval and 6.7% / 20.6% on 1-shot MBPP
+[@gat2024dfm], with infilling examples where the prompt is scattered
+through the function (slide 49). These sit well below the autoregressive
+model trained on code in the same comparison (14.3 / 21.3 on HumanEval,
+17.0 / 34.3 on MBPP). Given the true output length (the "oracle length"
+setting) DFM rises to 11.6% Pass@1 on HumanEval and 13.1% on MBPP, so
+part of the gap comes from having to fix the sequence length in advance
+-- the limitation Edit Flows (@sec-edit) removes.
+
+### The mixture path
+
+::: {#def-mixture}
+## Mixture path
+Fix a source sequence $x_0$ and a data sequence $x_1$. Each token
+independently is still its source value or already its data value:
+$$
+p_t(x^i \mid x_0, x_1) = (1-\kappa_t)\, \delta_{x_0^i}(x^i) + \kappa_t\, \delta_{x_1^i}(x^i),
+\qquad
+p_t(x \mid x_0, x_1) = \prod_{i=1}^{D} p_t(x^i \mid x_0, x_1).
+$$ {#eq-ch20-mixture}
+The marginal path is $p_t(x) = \sum_{x_0, x_1} p_t(x \mid x_0, x_1)\, \pi(x_0, x_1)$.
 :::
+
+Compare with the continuous case: $X_t = (1-\kappa_t) X_0 + \kappa_t X_1$
+*averages* the endpoints, while @eq-ch20-mixture *picks one endpoint per token*,
+the data token with probability $\kappa_t$. The interpolation is on the
+probability mass function, not on the sample. A consequence that matters
+later: after computing a probability we still have to draw a categorical
+sample, a step the continuous flow does not have.
+
+Two sources are common (slide 50):
+
+* **mask source**, $x_0 = (\mathbf{m}, \dots, \mathbf{m})$. Then $X_t$ is
+  the data with a random set of tokens masked, each token visible with
+  probability $\kappa_t$. This is masked diffusion run from $t=0$ to $t=1$.
+* **uniform source**, $x_0$ drawn uniformly from $\mathcal{V}^D$. Then a
+  not-yet-switched token is a random token, as in uniform-state diffusion.
+
+For example, with mask source, $\kappa_t = t$ and $x_1 =$ "The cat sat
+on", one possible trajectory is [M][M][M][M] at $t=0$, [M][M] sat [M] at
+$t=0.25$, [M] cat sat [M] at $t=0.5$, The cat sat [M] at $t=0.75$, and the
+full sentence at $t=1$. With a uniform source the state at $t=0.5$ could
+read "The pen sat blue": "pen" and "blue" are source tokens that have not
+switched yet.
+
+### Probability velocity
+
+In continuous time a flow moves the *point*: $X_{t+h} = X_t + h\, u_t(X_t)$.
+In a discrete space there is nothing between two tokens to move through,
+so a discrete flow moves *probability*. For one token,
+$$
+X_{t+h}^i \sim \delta_{X_t^i}(\cdot) + h\, u_t^i(\cdot, X_t),
+$$ {#eq-ch20-euler-step}
+where $u_t^i(x, z)$ is the rate of moving the current token $z$ to $x$.
+This is exactly the rate $Q_t(z \to x)$ of the CTMCs of Part II. For the
+right-hand side of @eq-ch20-euler-step to be a probability vector for small
+$h$ we need
+$$
+u_t^i(x, z) \ge 0 \quad (x \ne z), \qquad \sum_{x} u_t^i(x, z) = 0 ,
+$$ {#eq-rate-conditions}
+so the diagonal entry $u_t^i(z, z) = -\sum_{x \ne z} u_t^i(x, z)$ is
+negative, and the probability of staying put is $1 + h\, u_t^i(z,z)$. In
+addition $h\, \vert u_t^i(z,z) \vert \le 1$, which is why the step must be
+small.
+
+**Example (slide 51, one token, $h = 0.1$).** The current token is
+$z=$ "cat" with $u(\text{dog}) = 3$ and $u(\text{hat}) = 1$. Rows sum to
+zero, so $u(\text{cat}) = -4$. Then $P(\text{dog}) = 0.1 \cdot 3 = 0.3$,
+$P(\text{hat}) = 0.1$, and $P(\text{stay}) = 1 - 0.1 \cdot 4 = 0.6$. The
+negative diagonal is exactly the probability that leaves the current
+bucket; the probabilities still sum to one.
+
+**The continuity equation.** If $X_t \sim p_t$ and we apply
+@eq-ch20-euler-step (one token, so drop $i$), then
+$$
+P(X_{t+h} = x) = \sum_z p_t(z)\,\big[\delta_z(x) + h\, u_t(x,z)\big]
+= p_t(x) + h \sum_z u_t(x,z)\, p_t(z).
+$$
+Subtracting $p_t(x)$, dividing by $h$ and letting $h \to 0$ gives the
+Kolmogorov forward equation, which is the discrete continuity equation:
+$$
+\dot p_t(x) = \sum_z u_t(x, z)\, p_t(z)
+\qquad \big(\text{continuous: } \dot p_t + \operatorname{div}(p_t u_t) = 0\big).
+$$ {#eq-ch20-continuity}
+We say that $u_t$ *generates* $p_t$ when @eq-ch20-continuity holds for all $t$.
+For a sequence, the velocity used by DFM is *factorized*: in an
+infinitesimal step at most one token changes, and token $i$ moves with
+rate $u_t^i(\cdot, X_t)$ that may depend on the whole sequence.
+
+### The conditional velocity
+
+::: {#prp-conditional-velocity}
+## Conditional velocity of the mixture path
+For fixed $x_1$ (and any $x_0$), the rate
+$$
+u_t(x, z \mid x_1) = \frac{\dot\kappa_t}{1-\kappa_t}\,\big[\delta_{x_1}(x) - \delta_z(x)\big]
+$$ {#eq-cond-velocity}
+satisfies @eq-rate-conditions (if $\dot\kappa_t \ge 0$) and generates the
+single-token mixture path $p_t(\cdot \mid x_0, x_1)$ of @eq-ch20-mixture.
+:::
+
+::: {.proof}
+*Rate conditions.* For $x \ne z$ the rate is $\dot\kappa_t/(1-\kappa_t)
+\ge 0$ if $x = x_1$ and $0$ otherwise. Summing over $x$ gives
+$\frac{\dot\kappa_t}{1-\kappa_t}(1 - 1) = 0$. If $z = x_1$ the bracket is
+identically zero: a token that already shows its data value never leaves.
+
+*Continuity.* Write $r_t = \dot\kappa_t/(1-\kappa_t)$ and
+$p_t(z) = (1-\kappa_t)\delta_{x_0}(z) + \kappa_t \delta_{x_1}(z)$. Then
+$$
+\begin{aligned}
+\sum_z u_t(x, z \mid x_1)\, p_t(z)
+&= r_t \Big[\delta_{x_1}(x) \sum_z p_t(z) - p_t(x)\Big]
+ = r_t \big[\delta_{x_1}(x) - (1-\kappa_t)\delta_{x_0}(x) - \kappa_t \delta_{x_1}(x)\big] \\
+&= r_t (1-\kappa_t)\big[\delta_{x_1}(x) - \delta_{x_0}(x)\big]
+ = \dot\kappa_t \big[\delta_{x_1}(x) - \delta_{x_0}(x)\big]
+ = \frac{d}{dt}\, p_t(x \mid x_0, x_1).
+\end{aligned}
+$$
+So @eq-ch20-continuity holds. For a sequence, the product rule gives
+$\frac{d}{dt}\prod_i p_t(x^i \mid \cdot) = \sum_i \dot p_t(x^i \mid \cdot)
+\prod_{k \ne i} p_t(x^k \mid \cdot)$, which is exactly what is generated by
+letting each token move with its own rate @eq-cond-velocity while the
+others stay fixed. That is the factorized velocity.
+:::
+
+**Interpretation: a hazard rate.** Under the conditional path each token
+switches from $x_0^i$ to $x_1^i$ once, at a random time $T^i$ with
+$P(T^i \le t) = \kappa_t$. The probability of switching in $(t, t+h]$
+given that it has not switched yet is
+$$
+P(T^i \in (t, t+h] \mid T^i > t) = \frac{\kappa_{t+h} - \kappa_t}{1 - \kappa_t}
+= h\, \frac{\dot\kappa_t}{1-\kappa_t} + O(h^2),
+$$
+so the rate in @eq-cond-velocity is the hazard rate
+$P(\text{switch now} \mid \text{not switched yet})$. Slide 52 checks this
+with numbers: $\kappa_t = t$, $t = 0.5$, $h = 0.1$ gives rate $1/(1-0.5)
+= 2$ and switch probability $h \cdot 2 = 0.2$; directly, the switch time
+is $U(0,1)$, and $P(T \in (0.5, 0.6] \mid T > 0.5) = 0.1/0.5 = 0.2$. The
+lecture stressed this second reading: the velocity is nothing but the
+conditional probability of being unmasked in the next interval, given that
+the token is still masked. @fig-mixture shows the path and its rate for the
+linear scheduler $\kappa_t = t$ and, as an illustration of a scheduler
+that keeps tokens at the source longer, the cubic $\kappa_t = t^3$.
+
+![The mixture path for one token. (a) The data token gains the probability the source token loses; the cubic scheduler $\kappa_t = t^3$ (an illustration) keeps most tokens at the source until late. (b) The jump rate of a token that has not switched yet, $\dot\kappa_t/(1-\kappa_t)$, blows up as $t \to 1$: every token must have switched by $t=1$. At $t = 0.5$ the linear rate is 2, the number used in slide 52.](figures/lec19/ggred0123-mixture-path.png){#fig-mixture width=95%}
+
+### The marginal velocity: ask the denoiser
+
+At generation time $x_1$ is unknown. The same averaging as in continuous
+flow matching solves this.
+
+::: {#prp-marginal-velocity}
+## Marginalization
+Suppose for every pair $(x_0, x_1)$ the conditional velocity
+$u_t(\cdot, \cdot \mid x_0, x_1)$ generates $p_t(\cdot \mid x_0, x_1)$. Then
+$$
+u_t(x, z) = \sum_{x_0, x_1} u_t(x, z \mid x_0, x_1)\, \frac{p_t(z \mid x_0, x_1)\,\pi(x_0, x_1)}{p_t(z)}
+= \mathbb{E}\big[u_t(x, z \mid X_0, X_1) \,\big\vert\, X_t = z\big]
+$$
+generates the marginal path $p_t$ (wherever $p_t(z) > 0$).
+:::
+
+::: {.proof}
+$$
+\sum_z u_t(x,z)\, p_t(z)
+= \sum_{x_0, x_1} \pi(x_0,x_1) \sum_z u_t(x, z \mid x_0, x_1)\, p_t(z \mid x_0, x_1)
+= \sum_{x_0, x_1} \pi(x_0,x_1)\, \dot p_t(x \mid x_0, x_1) = \dot p_t(x).
+$$
+The rate conditions survive because they are linear and the weights are
+nonnegative and sum to one.
+:::
+
+Apply this to @eq-cond-velocity token by token. The only random quantity
+inside the bracket is $\delta_{X_1^i}(x)$, whose conditional expectation
+given $X_t$ is the posterior probability that the clean token is $x$:
+$$
+\boxed{\;u_t^i(x, X_t) = \frac{\dot\kappa_t}{1-\kappa_t}\Big[p_{1|t}(x \mid X_t) - \delta_{X_t^i}(x)\Big]\;}
+\qquad
+p_{1|t}(x \mid X_t) = P(X_1^i = x \mid X_t).
+$$ {#eq-marginal-velocity}
+The scheduler factor is known; the **probability denoiser** $p_{1|t}$ is
+the only thing the network has to learn. This is the same formula as the
+$x$-prediction form of continuous flow matching with the same scheduler,
+$u_t(X_t) = \frac{\dot\kappa_t}{1-\kappa_t}\big(\hat x_{1|t}(X_t) - X_t\big)$,
+with the predicted point $\hat x_{1|t}$ replaced by the predicted
+distribution $p_{1|t}$ and the current point $X_t$ by the point mass
+$\delta_{X_t}$ (slide 52).
+
+Slide 52 also mentions a *noise-prediction* form,
+$u = \frac{\dot\kappa_t}{\kappa_t}\big[\delta_z - p_{0|t}\big]$, built
+from the posterior $p_{0|t}$ of the *source* token. Its off-diagonal
+entries are negative, so it is not a forward rate. With the opposite sign,
+$\check u_t(x, z) = \frac{\dot\kappa_t}{\kappa_t}\big[p_{0|t}(x \mid X_t) - \delta_z(x)\big]$
+is a valid rate for running the path *backward* in time, toward the
+source. The same computation as in the proof of
+@prp-conditional-velocity shows this for the conditional version:
+$\sum_z \frac{\dot\kappa_t}{\kappa_t}[\delta_{x_0}(x) - \delta_z(x)]\,p_t(z \mid x_0, x_1)
+= \dot\kappa_t[\delta_{x_0}(x) - \delta_{x_1}(x)] = -\dot p_t(x \mid x_0, x_1)$.
+The slide's point is that $p_{0|t}$ needs no second network for the
+usual sources. With a mask source it is simply $\delta_{\mathbf{m}}$, so
+$\check u$ re-masks a visible token at rate $\dot\kappa_t/\kappa_t$, and a
+backward velocity comes for free. Part V uses exactly this in the corrector (@sec-pc).
+
+### Training: cross-entropy without a time weight
+
+Since only $p_{1|t}$ is unknown, DFM trains a network $f_\theta(X_t, t)$
+whose softmax $p^\theta_{1|t}$ approximates it (slide 53):
+$$
+\mathcal{L}_{\mathrm{CE}}(\theta) = \mathbb{E}_{t \sim U(0,1),\, (X_0,X_1) \sim \pi,\, X_t \sim p_t(\cdot \mid X_0, X_1)}
+\Big[-\sum_{i=1}^{D} \log p^\theta_{1|t}\big(X_1^i \mid X_t\big)\Big].
+$$ {#eq-ch20-ce}
+
+One training step: draw $x_1$ from the data, $x_0$ from the source and
+$t \sim U(0,1)$; set $X_t^i = x_1^i$ with probability $\kappa_t$ and
+$x_0^i$ otherwise; take the logits $f_\theta(X_t, t)$; add up the
+cross-entropies with $x_1^i$.
+
+Compare with the masked-diffusion loss of the previous lecture (slide 44):
+there the same cross-entropy carries the weight
+$w(t) = -\alpha_t'/(1-\alpha_t)$, which is $1/t$ for $\alpha_t = 1 - t$.
+Here there is *no* weight. The lecture's point was that the two losses have
+the same solution and differ only in how they optimize. Here is why.
+
+::: {#prp-ce-minimizer}
+## Any time weighting has the same minimizer
+Fix $t$ and $X_t = z$. Over all distributions $q$ on $\mathcal{V}$,
+$\mathbb{E}\big[-\log q(X_1^i) \mid X_t = z\big]$ is minimized uniquely by
+$q = p_{1|t}(\cdot \mid z)$. Consequently, for any weight $w(t) > 0$, a
+model flexible enough to represent $p_{1|t}$ minimizes
+$\mathbb{E}\big[w(t) \cdot (-\log p^\theta_{1|t}(X_1^i \mid X_t))\big]$
+at the true denoiser.
+:::
+
+::: {.proof}
+Write $p = p_{1|t}(\cdot \mid z)$. Then
+$$
+\mathbb{E}[-\log q(X_1^i) \mid X_t = z] = -\sum_x p(x) \log q(x)
+= H(p) + D_{\mathrm{KL}}(p \,\Vert\, q) \ge H(p),
+$$
+with equality if and only if $q = p$ (Gibbs' inequality). The weighted loss
+is an average, over $t$ and $z$, of nonnegative multiples of these
+conditional losses, and each of them is minimized by the same choice
+$q = p_{1|t}(\cdot \mid z)$, so the pointwise minimizer minimizes the
+whole sum.
+:::
+
+Two consequences tie this lecture to the previous one.
+
+* **The ELBO weight is the jump rate.** Translating time,
+  $\alpha_s = \kappa_{1-s}$ gives $\alpha_s' = -\dot\kappa_{1-s}$ and
+  $w(s) = -\alpha'_s/(1-\alpha_s) = \dot\kappa_t/(1-\kappa_t)$ at flow time
+  $t = 1-s$. The weight that turns the masked-LM loss into an ELBO is
+  exactly the rate of @eq-cond-velocity. It matters if one wants a
+  likelihood bound; it does not change the optimum.
+* **Regressing the velocity gives the same optimum too.** A squared-error
+  "flow matching" loss between $u^\theta = r_t[q - \delta_z]$ and the
+  conditional target $r_t[\delta_{X_1^i} - \delta_z]$, with
+  $r_t = \dot\kappa_t/(1-\kappa_t)$, splits as
+  $r_t^2\big(\Vert q - p\Vert^2 + \mathbb{E}\Vert p - \delta_{X_1^i}\Vert^2\big)$
+  (bias plus variance). It is minimized at the same $q = p$, but with the
+  time weight $r_t^2$. Minimizing @eq-ch20-ce is in this sense the same as
+  minimizing the conditional flow matching loss; only the weighting
+  differs.
+
+What the weight *does* change is optimization: which times dominate the
+gradient, and how noisy it is. The $1/t$ weight of the ELBO puts large
+weight on almost-clean inputs; the unweighted DFM loss does not.
+
+### Sampling
+
+Plugging @eq-marginal-velocity into @eq-ch20-euler-step gives, for each token,
+$$
+P(X_{t+h}^i = x) = \Big(1 - h\frac{\dot\kappa_t}{1-\kappa_t}\Big)\delta_{X_t^i}(x)
++ h\frac{\dot\kappa_t}{1-\kappa_t}\, p_{1|t}(x \mid X_t),
+$$
+a mixture of "stay" and "resample from the denoiser". That is the
+algorithm of slide 53:
+
+```{.python}
+# DFM sampling, n steps, h = 1/n (slide 53, Gat et al. 2024, Alg. 1)
+X = x0                                  # x0 ~ source
+for k in range(n):
+    t = k * h
+    p = softmax(f_theta(X, t))          # one network call, all tokens
+    for i in range(D):
+        if rand() < h * kdot(t) / (1 - kappa(t)):
+            X[i] = sample(p[i])         # categorical draw
+return X
+```
+
+With a mask source a visible token is copied by the denoiser
+($p_{1|t}(\cdot \mid X_t) = \delta_{X_t^i}$ when $X_t^i \ne \mathbf{m}$),
+so only masked tokens change and the sampler reveals each masked token
+with probability $h\dot\kappa_t/(1-\kappa_t)$. The masked-diffusion sampler
+of slide 44 reveals with probability $(\alpha_s - \alpha_t)/(1-\alpha_t)$,
+which in flow time is $(\kappa_{t+h} - \kappa_t)/(1-\kappa_t)$, the exact
+hazard computed above. The two agree to first order in $h$, and exactly
+for the linear scheduler, where both equal $h/(1-t)$. So with a mask
+source, DFM sampling *is* masked-diffusion sampling run from $t = 0$ to
+$t = 1$. The lecture's summary: the transition probabilities are computed
+slightly differently, but once they are computed, every method so far ends
+in the same categorical sampling step.
+
+### Source--target couplings
+
+Nothing in @prp-marginal-velocity required $X_0$ and $X_1$ to be
+independent. Slide 54 contrasts two couplings, using $\mathbb{I} \in \{0,1\}^D$
+for a random subset of positions:
+$$
+\text{U-coupling: } (X_0, X_1) = \big((\mathbf{m}, \dots, \mathbf{m}),\, X_1\big),
+\qquad
+\text{C-coupling: } (X_0, X_1) = \big(\mathbb{I}\odot X_1 + (\mathbf{1} - \mathbb{I}) \odot (\mathbf{m}, \dots, \mathbf{m}),\, X_1\big).
+$$
+Under the C-coupling some tokens of the source are already the data
+tokens and stay fixed for the whole path. This is exactly the conditioning
+situation of code infilling: the given parts of the program are the
+"open" tokens of $X_0$ and only the masked ones are generated, so the
+model is trained on the same kind of input it sees when prompted. In the
+lecture's words: conditional flow matching here is just copying the fixed
+tokens from start to end while the others travel.
+
+### Results reported for DFM
+
+The lecture went through three experiments (slides 55--57), all from
+[@gat2024dfm]:
+
+* **Unconditional text** (OpenWebText, generative perplexity under larger
+  models). At 1024 function evaluations (NFE) DFM reaches a Llama-2
+  perplexity of 22.3--22.5 against 31.4 for the AR baseline, and it beats
+  the continuous-time discrete diffusion baselines of Lou et al. (SEDD)
+  and Campbell et al. at each of 256/512/1024 NFE. The entropy column
+  matters when reading such tables: two older baselines have entropy
+  4.8--5.2 against 7.7 for the data, i.e. they reach their perplexity
+  partly by repeating themselves.
+* **Conditional text** (prompt = first tokens). The C-coupling improves
+  over the U-coupling (Llama-2 perplexity 10.2/8.9 against 10.7/9.5 at
+  256/512 NFE), and both beat the 1.7B AR model (14.3).
+* **Images** (CIFAR-10, FID). DFM with a cubic scheduler beats the masked
+  AR model MaskGIT [@chang2022maskgit] once enough steps are allowed, and
+  the cubic scheduler is much better than the linear one.
+
+### Two kinds of perplexity
+
+Two numbers in this lecture are both called perplexity and are not
+interchangeable. *Generative perplexity* scores the model's own samples
+under a larger judge LM (GPT-2, Llama-2/3 above); it is not a likelihood
+bound, which is why DFM reports it (@eq-ch20-ce is not one) and why the entropy
+column matters -- a sampler that repeats a few safe words scores well.
+*Test perplexity* is $\exp$ of the per-token negative log-likelihood of
+held-out text; an autoregressive model computes it exactly, while a
+diffusion model only bounds it from above through its ELBO and reports it
+with a $\le$ sign, as the kinetic-optimal text models below do. A bound
+and a judge-LM score are not directly comparable.
+
+### The practical catch: no KV cache
+
+The lecture added a caution that the tables do not show. An AR model uses
+causal attention, so the keys and values of past tokens never change and
+can be cached (KV caching); each new token costs one incremental step.
+Discrete diffusion and DFM need *bidirectional* attention, every token can
+change the representation of every other, and a cache is not directly
+available. Most reported comparisons ignore KV caching, so the wall-clock
+picture can be less favourable than the NFE counts suggest. Later parts of
+the deck (multi-token prediction, block diffusion) combine AR structure,
+to keep the cache, with diffusion-style parallel decoding.
+
+## Kinetic-optimal velocities and metric-induced paths {#sec-kinetic}
+
+### Many velocities give the same path
+
+The mixture path has a blind spot. In an image, if the target pixel is
+200, then 199 is "almost right" and 0 is very wrong, but under
+@eq-ch20-mixture both are equally wrong: a token jumps straight from noise to
+$x_1$ and never passes through nearby values. The geometry of the state
+space plays no role in the velocity. To use other paths we need a velocity
+for an arbitrary $p_t$, and the first problem is that it is not unique.
+
+Slide 58 pictures probability as water in buckets: a **bucket** is a token
+value, the **water level** is $p_t(x)$, the **flux** $j_t(z \to x) \ge 0$
+is the water per unit time through the pipe $z \to x$, and the
+**velocity** is the speed per unit of water in the source bucket,
+$u_t(x, z) = j_t(z \to x)/p_t(z)$. With
+$\operatorname{div}(j)(x) = \sum_z [j(x \to z) - j(z \to x)]$ (net
+outflow), @eq-ch20-continuity reads $\dot p_t = -\operatorname{div}(j_t)$.
+
+Now add a flux $c$ that circulates around a loop, say $0.1$ along
+$A \to B \to C \to A$. Every bucket gains $0.1$ and loses $0.1$, so
+$\operatorname{div}(c) = 0$ and the levels do not change, but every
+velocity does. Any divergence-free circulation can be added, so a path
+$p_t$ has infinitely many generating velocities. Which one to use? The
+one that moves the least water.
+
+### The kinetic-energy problem
+
+::: {#def-kinetic}
+## Kinetic-optimal flux
+For a given path $p_t$ with $p_t(x) > 0$ for all $x$, choose
+$$
+\min_{j \ge 0} \int_0^1 \sum_{x \ne z} \frac{w_t(x,z)}{p_t(z)}\, j_t(z \to x)^2 \, dt
+\quad \text{subject to} \quad \dot p_t = -\operatorname{div}(j_t).
+$$ {#eq-kinetic}
+:::
+
+Why divide by $p_t(z)$? Because then the cost is mass times speed squared:
+$$
+\frac{j^2}{p_t(z)} = \frac{(u\, p_t(z))^2}{p_t(z)} = p_t(z)\, u^2 .
+$$
+The lecture read this term by term: $p_t$ is a mass (nonnegative, total
+one, like sand in the earth mover's problem), $j = m v$ is a momentum, and
+$j^2/p = m v^2$ is twice the kinetic energy. Minimizing it is minimizing
+the energy spent to move the probability, like fuel consumption. The
+continuous analogue is $\int \rho \vert v \vert^2$, the Benamou--Brenier
+formulation of optimal transport [@benamou2000]. Without the division, a
+cost $j^2$ alone would let huge rates on almost-empty buckets cost
+nothing: a rate $u$ out of a bucket with tiny $p_t(z)$ moves almost no
+water, so $j$ is tiny even when $u$ is enormous.
+
+The weight $w_t$ is a design choice. Slide 59 takes $w_t(x,z) = 1/p_t(x)$,
+which makes the cost symmetric in the two ends of the pipe,
+$\text{cost} = j(z \to x)^2/(p_t(x) p_t(z))$, and gives a closed form.
+Other weights give other optima, usually without a formula. Since the
+constraint holds at each $t$ separately and the objective is an integral
+over $t$, the problem decouples: we solve it at each fixed $t$, and drop
+$t$ from the notation below.
+
+::: {#prp-kinetic-closed-form}
+## Closed form of the kinetic-optimal flux
+[@shaul2025kinetic] With $w(x,z) = 1/p(x)$, $p(x) > 0$ for all $x$ and $\sum_x \dot p(x) = 0$,
+the unique minimizer of @eq-kinetic is
+$$
+j^\star(z \to x) = \big[p(z)\,\dot p(x) - \dot p(z)\, p(x)\big]_+
+= p(x)\,p(z)\Big[\frac{\dot p(x)}{p(x)} - \frac{\dot p(z)}{p(z)}\Big]_+ ,
+$$ {#eq-jstar}
+$$
+u^\star(x, z) = \frac{j^\star(z\to x)}{p(z)} = p(x)\,\big[\partial_t \log p(x) - \partial_t \log p(z)\big]_+ .
+$$ {#eq-ustar}
+:::
+
+::: {.proof}
+The slide lists three steps; here they are with the details. The
+objective $F(j) = \frac12 \sum_{x \ne z} j(z\to x)^2/(p(x)p(z))$ (the
+factor $\frac12$ changes nothing) is strictly convex, and the constraints
+are linear, so the KKT conditions are necessary and sufficient and the
+minimizer is unique. Introduce a multiplier $\lambda(x)$ for each
+continuity constraint $\sum_z [j(z \to x) - j(x \to z)] = \dot p(x)$ and
+$\mu(z \to x) \ge 0$ for each $j(z \to x) \ge 0$:
+$$
+\mathcal{L} = F(j) - \sum_x \lambda(x)\Big(\sum_z [j(z\to x) - j(x\to z)] - \dot p(x)\Big) - \sum_{x \ne z} \mu(z \to x)\, j(z \to x).
+$$
+The variable $j(z \to x)$ appears in the constraint of $x$ (inflow, sign
+$+$) and of $z$ (outflow, sign $-$), so
+
+*1. Stationarity.*
+$\dfrac{j(z\to x)}{p(x)p(z)} - \lambda(x) + \lambda(z) - \mu(z \to x) = 0$.
+If $\lambda(x) > \lambda(z)$, then $j > 0$ (otherwise $\mu < 0$), so
+$\mu = 0$ by complementary slackness and $j = p(x)p(z)(\lambda(x) - \lambda(z))$.
+If $\lambda(x) \le \lambda(z)$, then $j = 0$ with $\mu = \lambda(z) - \lambda(x) \ge 0$.
+Together: $j(z\to x) = p(x)\,p(z)\,[\lambda(x) - \lambda(z)]_+$.
+
+*2. Continuity.* Since $[a]_+ - [-a]_+ = a$,
+$$
+\sum_z \big[j(z\to x) - j(x\to z)\big] = \sum_z p(x)p(z)\big(\lambda(x) - \lambda(z)\big)
+= p(x)\Big(\lambda(x) - \sum_z p(z)\lambda(z)\Big) = \dot p(x),
+$$
+using $\sum_z p(z) = 1$ (the term $z = x$ is zero, so including it is
+harmless).
+
+*3. Solve.* $\lambda(x) = \dot p(x)/p(x) + c$ with
+$c = \sum_z p(z)\lambda(z)$. This is consistent, because then
+$\sum_z p(z) \lambda(z) = \sum_z \dot p(z) + c = c$. The constant cancels
+in $\lambda(x) - \lambda(z)$, and substituting into step 1 gives
+@eq-jstar; dividing by $p(z)$ gives @eq-ustar.
+:::
+
+The multiplier has a meaning: $\lambda = \dot p/p$ is the *relative growth
+rate* of each bucket, and water flows only from slower-growing to
+faster-growing buckets, in proportion to the gap. Because flow goes from
+low to high $\lambda$ only, the optimal flux has no loops: there is no
+circulation to remove. One can also check directly that the levels follow
+$p_t$:
+$\sum_z [j^\star(z\to x) - j^\star(x\to z)] = \sum_z [p(z)\dot p(x) - \dot p(z) p(x)] = \dot p(x)$,
+because $\sum_z p(z) = 1$ and $\sum_z \dot p(z) = 0$.
+
+The lecture also pointed out a resemblance to SEDD [@lou2024]. Dividing
+@eq-jstar by $p(z)$ term by term gives
+$$
+u^\star(x, z) = \Big[\dot p(x) - \dot p(z)\,\frac{p(x)}{p(z)}\Big]_+ ,
+$$
+so the optimal velocity is built from rates of change and the probability
+ratio $p(x)/p(z)$. That is the same kind of ratio as the concrete score of
+Part II, where the reverse rate from $z$ to $x$ is a forward rate times
+$p_t(x)/p_t(z)$.
+
+### Worked example: three buckets
+
+Slides 58 and 60 use $p = (0.5, 0.3, 0.2)$ and $\dot p = (-0.3, +0.1, +0.2)$
+for buckets $A, B, C$. The relative growth rates are
+$\dot p/p = (-0.6, +0.33, +1.0)$, so the order of $\lambda$ is
+$A < B < C$ and water flows $A \to B$, $A \to C$, $B \to C$:
+
+| Flow | $p(z)\dot p(x) - \dot p(z)p(x)$ | $j^\star$ |
+|---|---|---|
+| $A \to B$ | $0.5 \cdot 0.1 - (-0.3)\cdot 0.3$ | 0.14 |
+| $A \to C$ | $0.5 \cdot 0.2 - (-0.3)\cdot 0.2$ | 0.16 |
+| $B \to C$ | $0.3 \cdot 0.2 - 0.1 \cdot 0.2$ | 0.04 |
+| reverse directions | negative | 0 |
+
+Check: $A$ loses $0.30$, $B$ gains $0.14 - 0.04 = 0.10$, $C$ gains
+$0.20$. Note that $B$ grows and yet passes water on to $C$, because $C$
+grows faster *relatively*. The velocity out of $A$ toward $B$ is
+$u^\star(B, A) = 0.14/0.5 = 0.28$.
+
+To see that this is really the cheapest choice, @fig-buckets compares the
+symmetric cost $\sum j^2/(p(x)p(z))$ of three fluxes that all produce the
+same $\dot p$: the optimum ($0.413$); the "direct" flux that sends $A$'s
+water straight to $B$ and $C$ with no $B \to C$ pipe ($0.467$); and the
+optimum plus the $0.1$ loop of slide 58 ($1.067$). Routing a little water
+through $B$ is cheaper than the direct route, because the cost penalizes
+large fluxes quadratically; adding a loop more than doubles the cost and
+achieves nothing.
+
+![Three fluxes that produce the same change of water levels ($\dot p = (-0.3, +0.1, +0.2)$, levels $p = (0.5, 0.3, 0.2)$), with their symmetric kinetic cost $\sum j^2/(p(x)p(z))$. Left: the closed form @eq-jstar. Middle: no $B \to C$ pipe. Right: the optimum plus a loop of $0.1$ around $A \to B \to C \to A$ (the red arrow is the return pipe $C \to A$).](figures/lec19/ggred0123-buckets.png){#fig-buckets width=100%}
+
+### Check: the mixture path is already kinetic-optimal
+
+Slide 61 applies @eq-jstar to the mixture path of one token. Only two
+buckets carry mass: $x_0$ with $p = 1 - \kappa_t$, $\dot p = -\dot\kappa_t$,
+and $x_1$ with $p = \kappa_t$, $\dot p = +\dot\kappa_t$ (we apply the
+closed form on this support, where $p > 0$ for $0 < t < 1$). Then
+$$
+j^\star(x_0 \to x_1) = (1-\kappa_t)\dot\kappa_t - (-\dot\kappa_t)\kappa_t = \dot\kappa_t,
+\qquad
+j^\star(x_1 \to x_0) = [\kappa_t(-\dot\kappa_t) - \dot\kappa_t(1-\kappa_t)]_+ = [-\dot\kappa_t]_+ = 0,
+$$
+$$
+u^\star(x_1, x_0) = \frac{j^\star}{p(x_0)} = \frac{\dot\kappa_t}{1-\kappa_t},
+$$
+which is the DFM velocity @eq-cond-velocity. Numbers: $\kappa_t = t$ at
+$t = 0.5$ gives $u^\star = 1/0.5 = 2$, the rate of slide 52; relative
+growth rates are $-2$ and $+2$ and $j^\star = 0.5 \cdot 0.5 \cdot (2-(-2)) = 1 = \dot\kappa$.
+
+There is a simple reason. With two buckets, $x_1$ must gain $\dot\kappa_t$
+and can only get it from $x_0$; any other velocity adds back-and-forth
+flow $x_0 \rightleftarrows x_1$, which only costs more. So the kinetic
+view adds nothing for the mixture path, as the lecture remarked ("it seems
+like there is nothing gained"). The new freedom is not in the velocity
+but in the **path**: paths through intermediate states, with more than two
+buckets, need the general formula.
+
+### Metric-induced probability paths
+
+::: {#def-metric-path}
+## Metric-induced path
+Given a distance $d(x, x_1)$ between token values and an increasing
+$\beta_t$ with $\beta_0 = 0$ and $\beta_t \to \infty$ as $t \to 1$,
+$$
+p_t(x \mid x_1) = \operatorname{softmax}_x\big(-\beta_t\, d(x, x_1)\big)
+= \frac{e^{-\beta_t d(x, x_1)}}{Z_t}, \qquad Z_t = \sum_{y} e^{-\beta_t d(y, x_1)} .
+$$ {#eq-metric-path}
+:::
+
+Values closer to $x_1$ get larger probability. At $\beta_0 = 0$ the path
+is uniform; as $\beta_t \to \infty$ all mass sits on $x_1$. In between,
+mass passes through nearby values, like continuous diffusion. Slide 62
+tabulates a toy vocabulary of five pixel values with $x_1 = 200$ and
+$d = \vert x - 200 \vert$, normalizing over these five values only (so
+$\beta_t = 0$ gives 0.2 each); for example at $\beta_t = 0.02$,
+$$
+p_t \propto \big(e^{-3}, e^{-2}, e^{-1}, e^{-0.2}, 1\big) \text{ for } x = (50, 100, 150, 190, 200)
+\;\Rightarrow\; p_t \approx (0.02, 0.06, 0.16, 0.35, 0.42),
+$$
+and at $\beta_t = 0.1$ it is $(0, 0, 0.005, 0.27, 0.73)$. Reading down a
+column of the slide's table: the far values empty first, and the near
+value 190 fills up before handing over to 200. @fig-metric shows the same
+path over all 256 intensities (so every probability there is much smaller)
+and contrasts it with the mixture path, which keeps a flat floor everywhere
+and a spike at $x_1$.
+
+![Two paths toward the pixel value $x_1 = 200$ over the 256 intensities (log scale). (a) The metric-induced path @eq-metric-path concentrates gradually around $x_1$: at every time, values near 200 are much more likely than far ones. (b) The mixture path with a uniform source is a flat floor plus a spike at $x_1$; 199 is never more likely than 0.](figures/lec19/ggred0123-metric-path.png){#fig-metric width=100%}
+
+**The velocity of a metric path.** Plug @eq-metric-path into @eq-ustar.
+Since $\log p_t(x \mid x_1) = -\beta_t d(x, x_1) - \log Z_t$, the
+normalizer cancels in the difference of log-derivatives:
+$$
+\partial_t \log p_t(x \mid x_1) - \partial_t \log p_t(z \mid x_1) = \dot\beta_t\,\big[d(z, x_1) - d(x, x_1)\big],
+$$
+$$
+u_t^\star(x, z \mid x_1) = p_t(x \mid x_1)\, \dot\beta_t\, \big[d(z, x_1) - d(x, x_1)\big]_+ .
+$$ {#eq-metric-velocity}
+A token jumps **only to values closer to $x_1$** than the current one, and
+faster when the gain in distance is bigger and the destination is more
+likely. No network is needed for $u^\star$ itself. Slide 63's numbers,
+current $z = 100$, $\beta = 0.02$, $\dot\beta = 0.1$:
+
+| to $x$ | $p_t(x \vert x_1)$ | gain $d(z) - d(x)$ | rate $u^\star$ |
+|---|---|---|---|
+| 200 | 0.42 | 100 | $0.42 \cdot 0.1 \cdot 100 = 4.2$ |
+| 190 | 0.35 | 90 | $3.1$ |
+| 150 | 0.16 | 50 | $0.8$ |
+| 50 | 0.02 | farther | 0 |
+
+The biggest jump is straight to the target, then to the near value 190.
+
+**Sampling and training.** The rate @eq-metric-velocity needs $x_1$. By
+@prp-marginal-velocity the velocity that generates the marginal path is
+the posterior average
+$u_t(x, z) = \sum_{x_1} u_t^\star(x, z \mid x_1)\, p_{1|t}(x_1 \mid X_t)$,
+so again only the denoiser is learned. The sampler of slide 63 uses one
+posterior sample per step: draw $\hat X_1^i \sim p^\theta_{1|t}(\cdot \mid X_t)$
+and move token $i$ with $u^\star_t(\cdot, X_t^i \mid \hat X_1^i)$. This is
+valid to first order, because averaging the one-step transition over the
+draw gives
+$\mathbb{E}_{\hat X_1}\big[\delta_z + h\, u^\star(\cdot, z \mid \hat X_1)\big] = \delta_z + h\, u_t(\cdot, z)$.
+Because the guess is redrawn at every step, an early bad guess is not
+locked in. On training, the lecture's take-home message: the network is
+still the denoiser $p^\theta_{1|t}$, trained by the same kind of
+cross-entropy (slides 63 and 68 list the CTMC ELBO of Part II; in the
+paper the closed-form ELBO, Sec. 6, is derived for mixture paths, and it
+is what gives the text likelihood bounds below); **training is the same,
+only sampling changes**, through the distance in @eq-metric-velocity.
+
+### Results reported for kinetic-optimal DFM
+
+* **Text** (FineWeb-Edu, slide 64). Text has no natural metric, so the
+  source is built from token statistics,
+  $p(x^i) = \operatorname{softmax}(-\beta_0 \log p_{\text{stats}}(x^i))$.
+  Kinetic-optimal DFM, with mask or with this source, matches the
+  mask-based SEDD and MD4 on zero-shot perplexity bounds without ever
+  using a mask token; on LAMBADA, for instance, the bound is 58.41
+  against 58.57 for SEDD and 61.27 for MD4. As the slide notes, for
+  large $\beta_0$ this source concentrates on the rarest tokens, so it
+  behaves much like a mask.
+* **Images** (CIFAR-10, slide 65), with $d(x,y) = \vert x - y\vert$ on
+  pixel values. DFM with the metric path reaches FID 3.43, against 3.63
+  for DFM with a mask [@gat2024dfm], 3.74 for $\tau$LDR-10
+  [@campbell2022] and 7.34 for D3PM: the best discrete image result in
+  that comparison.
+
+## Edit Flows: variable-length generation {#sec-edit}
+
+Every model so far works on a *fixed* number of slots. Generating a short
+answer with a 1024-token model means producing a few real tokens and many
+masks (or padding) that are still processed at every step. Edit Flows
+[@havasi2025edit] (slides 66--67) drop the fixed slots. The CTMC lives on
+sequences of *any* length, and its jumps are **edit operations**, as in
+the substitutions, insertions and deletions of DNA:
+
+* **substitute** token $i$ by $a$, with rate $\lambda^{\mathrm{sub}}_{i}(a)$;
+* **insert** token $a$ after position $i$, with rate $\lambda^{\mathrm{ins}}_{i}(a)$;
+* **delete** token $i$, with rate $\lambda^{\mathrm{del}}_{i}$.
+
+Given $X_t$ and $t$, the network outputs all of these rates for every
+position (slide 67, right; e.g. inserting "evolves" with rate 15.7 or
+"adapts" with rate 5.6). Sampling applies the sampled edits, so the length
+can start at 4 and end at 6. @fig-edit is a small example in the same
+spirit.
+
+![A variable-length trajectory made of edit operations. Highlighted tokens were just changed: one substitution, one deletion and two insertions take a 4-token start to a 5-token sentence. Fixed-slot discrete diffusion cannot change the length; an edit flow does it by design.](figures/lec19/ggred0123-edit-flow.png){#fig-edit width=85%}
+
+The network does not output a rate $\lambda^{\mathrm{ins}}_i(a)$ per token
+directly. Following the paper, each edit velocity factors into *where/which
+edit* and *which token* [@havasi2025edit]:
+$$
+u^\theta(\mathrm{ins}(x,i,a) \mid x) = \lambda^{\mathrm{ins}}_{t,i}(x)\, Q^{\mathrm{ins}}_{t,i}(a \mid x),
+\quad
+u^\theta(\mathrm{del}(x,i) \mid x) = \lambda^{\mathrm{del}}_{t,i}(x),
+\quad
+u^\theta(\mathrm{sub}(x,i,a) \mid x) = \lambda^{\mathrm{sub}}_{t,i}(x)\, Q^{\mathrm{sub}}_{t,i}(a \mid x),
+$$ {#eq-edit-rate}
+where $\lambda_{t,i} \ge 0$ decides whether and where an edit happens and
+the normalized $Q_{t,i}$ decides which token, both read off the whole
+sequence $x$. Because the $Q$ are normalized, the rates alone give the
+diagonal entry,
+$$
+u^\theta(x \mid x) = -\sum_{i} \big(\lambda^{\mathrm{ins}}_{t,i}(x) + \lambda^{\mathrm{del}}_{t,i}(x) + \lambda^{\mathrm{sub}}_{t,i}(x)\big).
+$$ {#eq-edit-diagonal}
+
+**How it is trained.** The lecture stayed at the level of the concept;
+slide 68 names the loss only as "rate matching with an aligned edit path".
+Following the paper [@havasi2025edit], the idea is to reuse the DFM
+machinery on an enlarged state. Align $x_0$ and $x_1$ into two
+sequences $z_0, z_1$ of equal length by inserting a blank symbol
+$\varepsilon$ where one side has no token. Positions then fall into four
+kinds: $z_0^i = \varepsilon$, $z_1^i = a$ (an insertion);
+$z_0^i = a$, $z_1^i = \varepsilon$ (a deletion); two different tokens (a
+substitution); and equal tokens (nothing to do). A mixture path on the
+aligned pair, with each position switching from $z_0^i$ to $z_1^i$ at
+rate $\dot\kappa_t/(1-\kappa_t)$, gives an aligned state $z_t$; removing
+its blanks gives $X_t$, and the edits that $z_t$ still needs to reach
+$z_1$ are the targets. The model rates are fitted by a
+rate-matching loss of the Poisson form "sum of all predicted rates minus
+target-weighted log of the rates of the needed edits". The reason this works is a one-line
+calculation: for one edit with target rate $c \ge 0$, the function
+$\lambda \mapsto \lambda - c \log \lambda$ is minimized at $\lambda = c$;
+averaging $c$ over the posterior of the alignment given $X_t$ makes the
+optimal $\lambda$ the posterior mean of the target rate, which is the
+marginal rate, exactly as in @prp-marginal-velocity.
+
+The lecture's assessment: this is something continuous diffusion cannot
+do at all (a continuous sample has a fixed dimension), and it is a natural
+use of the discrete framework. The cost is computational: alignment and
+the larger space of possible edits make training and sampling more
+expensive. The same idea also suggests treating image tokens and text
+tokens as different kinds of tokens in one model.
+
+## Part IV at a glance {#sec-glance}
+
+The notation is confusing because the time direction flips between the
+two families: in diffusion $t=1$ is noise and $t=0$ is data; in flows
+$t=0$ is the source and $t=1$ is the data. The lecture's summary of what
+is really the same is slide 68:
+
+| | Masked diffusion (Part III) | Discrete flow matching | Kinetic-optimal DFM | Edit Flows |
+|---|---|---|---|---|
+| Time | 1 (noise) to 0 (data) | 0 (source) to 1 (data) | 0 to 1 | 0 to 1 |
+| Path | fixed mask / uniform noise | mixture: source or data, per token | any path, e.g. metric-induced | edits on sequences of any length |
+| Network learns | $\mu_\theta = p(x_0 \vert x_t)$ | $p_{1\vert t}(x \vert X_t)$ | $p_{1\vert t}$; velocity in closed form | rates of insert / delete / substitute |
+| Loss | weighted CE (ELBO) | CE | CTMC ELBO | rate matching on an aligned edit path |
+| Sampling step | reveal w.p. $(\alpha_s - \alpha_t)/(1-\alpha_t)$ | jump w.p. $h\dot\kappa/(1-\kappa)$ to a $p_{1\vert t}$ sample | guess $X_1$, step with $u^\star$ | apply sampled edits |
+| Gain | simple, scalable | general paths and couplings | similarity-aware paths | variable length, no fixed slots |
+
+The take-home message of the lecture: for masked processes, every
+formulation (D3PM, MD4/MDLM, DFM, kinetic-optimal DFM; SEDD's score
+entropy looks different, but for absorbing noise it reduces to the same
+masked cross-entropy, slide 41) ends with a cross-entropy on the denoiser, with different and in fact rather similar
+time weights, and DFM is the one with no weight at all. Every sampler
+computes a transition probability and then draws a categorical sample.
+Nothing forces a mask source: a uniform or statistics-based source works
+in the same formulation, although, as the lecture noted, the loss changes
+somewhat. With a uniform source no position is known to be clean, so
+every position contributes to the cross-entropy (with a mask source the
+visible ones are simply copied), and the ELBO, if one wants it, loses its
+simple masked form.
+
+## Taking fewer steps: tau-leaping and predictor--corrector {#sec-fast}
+
+### The problem
+
+A masked sampler that reveals one token per step needs as many steps as
+there are tokens: 1000 steps for 1000 tokens. That throws away the main
+promise of diffusion, parallel generation. In continuous diffusion the
+1000-step samplers were later compressed by distillation, down to one
+step. Part V asks for the discrete counterpart. Two classical tools come
+first, $\tau$-leaping and predictor--corrector; the modern route, the
+Diffusion Duality, connects discrete diffusion to Gaussian diffusion so
+that continuous distillation applies (@sec-duo).
+
+In this part the slides return to the diffusion convention of Part II:
+time runs from noise to data, a reverse step goes from $t$ to $t-\tau$,
+and $\hat R_t^i(x_t^i, s)$ is the learned reverse rate for token $i$ to
+jump to $s$.
+
+### Euler versus tau-leaping
+
+The Euler step is @eq-ch20-euler-step in Part II notation:
+$$
+x_{t-\tau}^i \sim \delta_{x_t^i}(\cdot) + \tau\, \hat R_t^i(x_t^i, \cdot),
+$$
+so each token jumps at most once per step, with probability $\tau$ times
+the rate. $\tau$-leaping [@gillespie2001; @campbell2022] instead
+counts how many times each jump would fire during $\tau$ if the rates were
+frozen:
+$$
+x_{t-\tau}^i = x_t^i + \sum_s P_s\,(s - x_t^i), \qquad P_s \sim \operatorname{Poisson}\big(\tau\, \hat R_t^i(x_t^i, s)\big).
+$$ {#eq-tau-leaping}
+
+**Where the Poisson comes from.** Freeze the rate of one particular jump
+at $r$ over an interval of length $\tau$ and split the interval into $m$
+small pieces. In each piece the jump fires with probability $r\tau/m$,
+independently, so the number of firings is
+$\operatorname{Binomial}(m, r\tau/m)$, which converges to
+$\operatorname{Poisson}(r\tau)$ as $m \to \infty$. Jumps to different
+targets are independent Poisson counts. For a numeric state (as in
+chemical reaction counts, where the method comes from) one simply adds
+up the jumps, which is what @eq-tau-leaping writes. For categorical data
+two jumps of the same token cannot be added, so if more than one jump
+fires the update is rejected and the token keeps $x_t^i$.
+
+**Numbers (slide 70): rate $r = 2$, $\tau = 0.1$.**
+
+* Euler: $P(\text{jump}) = \tau r = 0.2$.
+* Exact, with the rate held constant: $P(\text{at least one jump}) = 1 - e^{-0.2} = 0.181$.
+* $\tau$-leaping: $P(N \ge 1) = 0.181$ and
+  $P(N \ge 2) = 1 - e^{-0.2}(1 + 0.2) = 0.018$, rejected. So the token
+  actually moves with probability $P(N = 1) = 0.2\, e^{-0.2} = 0.164$.
+
+For small $\tau$ all three agree, since $1 - e^{-r\tau} = r\tau + O(\tau^2)$.
+For large $\tau$, Euler over-jumps and stops being a probability once
+$r\tau > 1$, while $\tau$-leaping stays a probability but rejects more and
+more often (@fig-tau). The gain is that **all tokens are updated in
+parallel with one network call per step**. The price, and the source of
+the error, is twofold: the rates are frozen during $\tau$, and the tokens
+are treated as independent within the step. Masked diffusion needs
+neither trick for a single token, because its reveal rule
+$(\alpha_s - \alpha_t)/(1-\alpha_t)$ is already exact per token (discrete
+Tweedie, slide 31). The independence error remains, and @sec-ch20-toy measures
+it.
+
+![Probability that a token with jump rate $r = 2$ moves in one step of size $\tau$. Euler ($\tau r$) is first-order accurate and exceeds 1 beyond $\tau = 0.5$. The exact probability with frozen rate is $1 - e^{-\tau r}$. $\tau$-leaping accepts a single jump with probability $\tau r e^{-\tau r}$ and rejects when two or more jumps fire.](figures/lec19/ggred0123-tau-leaping.png){#fig-tau width=90%}
+
+### Predictor--corrector {#sec-pc}
+
+Masked samplers have a weakness: a revealed token is fixed forever, so a
+mistake made early can never be undone (slide 39). Predictor--corrector
+(PC) sampling adds steps that correct mistakes **without moving time**
+(slide 71) [@campbell2022]. As the lecture noted, this is the idea of
+the predictor--corrector sampler for continuous score-based SDEs
+[@sde], where a reverse-SDE step is followed by Langevin steps at
+the same noise level; here the Langevin steps are replaced by a CTMC that
+leaves the current marginal unchanged.
+
+* **Predictor**: one ordinary reverse step $t \to t - \tau$ (Euler or
+  $\tau$-leaping), usually a large one, unmasking several tokens at once.
+* **Corrector**: a few steps at the *same* $t$ with the rate
+  $R_t^c = R_t + \hat R_t$,
+  $x' \sim \delta_{x_t}(\cdot) + \Delta t\,\big(R_t(x_t, \cdot) + \hat R_t^\theta(x_t, \cdot)\big)$.
+
+::: {#prp-corrector}
+## The corrector leaves the current marginal unchanged
+Let $R_t$ be the forward rate matrix (rows sum to zero, $R_t(x, y)$ the
+rate $x \to y$), $q_t$ the forward marginal, with $q_t(x) > 0$ for every
+state $x$ (the reverse rate below divides by it), so
+$\partial_t q_t(y) = \sum_x q_t(x) R_t(x, y)$, and let $\hat R_t$ be the
+time-reversal rate, $\hat R_t(x, y) = R_t(y, x)\, q_t(y)/q_t(x)$ for
+$x \ne y$, with the diagonal making rows sum to zero. Then $q_t$ is a
+stationary distribution of $R_t + \hat R_t$.
+:::
+
+::: {.proof}
+For every $y$,
+$$
+\begin{aligned}
+\sum_x q_t(x)\,\hat R_t(x, y)
+&= \sum_{x \ne y} q_t(y) R_t(y, x) + q_t(y)\hat R_t(y,y)
+ = q_t(y)\big(-R_t(y,y)\big) - \sum_{x \ne y} q_t(x) R_t(x, y) \\
+&= -\Big(\sum_{x \ne y} q_t(x) R_t(x,y) + q_t(y) R_t(y,y)\Big) = -\sum_x q_t(x) R_t(x, y),
+\end{aligned}
+$$
+where we used $\sum_{x \ne y} R_t(y,x) = -R_t(y,y)$ and
+$q_t(y)\hat R_t(y,y) = -\sum_{x \ne y} q_t(x) R_t(x,y)$. Hence
+$\sum_x q_t(x)\big(R_t + \hat R_t\big)(x, y) = 0$ for all $y$.
+:::
+
+So a corrector step moves the sample around *within* $q_t$: it pulls a
+sample that drifted off $q_t$ (because of a large predictor step) back
+toward it, without changing $t$ (Prop. 4 of [@campbell2022]). In the
+masked case (slide 71) the forward rate $R_t$ **re-masks** and the reverse
+rate $\hat R_t$ **re-predicts**: after a predictor step produced "The dog
+sat on", the corrector re-masks "dog" and re-predicts it as "cat", which
+plain unmasking can never do. Re-masking is cheap (a categorical draw from
+the known forward process); re-predicting needs the network.
+
+**The flow view.** In the DFM language the same idea is to add a
+detailed-balance rate [@campbell2024dfm]:
+$$
+R_t^\eta = R_t^\star + \eta\, R_t^{\mathrm{DB}}, \quad \eta \ge 0,
+\qquad p_t(i)\, R_t^{\mathrm{DB}}(i, j) = p_t(j)\, R_t^{\mathrm{DB}}(j, i).
+$$
+Detailed balance implies
+$\sum_i p_t(i) R_t^{\mathrm{DB}}(i, j) = \sum_i p_t(j) R_t^{\mathrm{DB}}(j, i) = 0$,
+so $R^{\mathrm{DB}}$ shuffles mass but leaves $p_t$ unchanged, and
+$R^\eta$ still generates $p_t$. The knob $\eta$ is the amount of extra
+randomness, that is, the number of chances to correct. Gat et al. build
+their corrector sampler in the same spirit, combining the forward velocity
+$u_t$ and the backward (re-masking) velocity $\check u_t$ of @sec-dfm
+[@gat2024dfm]:
+$$
+\bar u_t = \alpha_t\, u_t - \beta_t\, \check u_t, \qquad \alpha_t, \beta_t > 0,
+$$ {#eq-dfm-corrector}
+which generates $p_t$ when $\alpha_t - \beta_t = 1$ (correction folded into
+the forward steps, as with $\eta$ above) and leaves $p_t$ invariant when
+$\alpha_t - \beta_t = 0$ (a pure corrector at fixed $t$).
+
+**Trade-off.** Each corrector step costs one more network call. It lets
+the sampler revisit tokens it got wrong, so a larger predictor step can
+be afforded; whether this saves compute overall depends on the step size
+and the masking rate. The lecture called these two tools the "classical"
+ones: they parallelize by exploiting rate statistics, not by learning a
+new sampler. Later lectures take up learned re-masking.
+
+### Worked example: the parallel-decoding error and one corrector step {#sec-ch20-toy}
+
+The lecture's motivation for Part V (one network call should reveal many
+tokens) has a precise cost. Here is the smallest case where it can be
+computed by hand and checked by simulation.
+
+**Setup.** Two tokens over $\{0, 1, 2\}$ that always agree:
+$p_{\text{data}}(v, v) = (0.4, 0.4, 0.2)$ for $v = 0, 1, 2$, and every
+mismatched pair has probability 0. The toy uses the DFM sampler, so time
+is flow time again: $t = 0$ is all-mask and $t = 1$ is data. Mask source,
+$\kappa_t = t$, $n$ steps of size $h = 1/n$, and the *exact* denoiser, so any error is due to the
+sampler, not to learning. With both tokens masked, the denoiser returns
+the marginal $(0.4, 0.4, 0.2)$ for each; once one token is visible, the
+other is predicted to be equal to it.
+
+**Error of the DFM sampler.** At step $k$ (time $t = kh$) a masked token
+is revealed with probability $h/(1 - kh) = 1/(n - k)$. The probability
+that a token is first revealed at step $k$ telescopes:
+$$
+\prod_{l<k}\Big(1 - \frac{1}{n-l}\Big)\cdot \frac{1}{n-k}
+= \frac{n-k}{n}\cdot\frac{1}{n-k} = \frac1n,
+$$
+so each token's reveal step is uniform over the $n$ steps, independently
+for the two tokens. If the two are revealed at different steps, the second
+copies the first and the pair is correct. If they are revealed at the same
+step, which happens with probability $1/n$, both are drawn independently
+from $(0.4, 0.4, 0.2)$ and disagree with probability
+$1 - \sum_v p(v)^2 = 1 - 0.36 = 0.64$. The generated distribution puts
+mass $\frac1n\, p(v)p(w)$ on each mismatch $v \ne w$ and loses
+$\frac1n\, p(v)(1-p(v))$ from each diagonal entry, so its total variation
+distance to the data is
+$$
+\mathrm{TV} = \frac{1 - \sum_v p(v)^2}{n} = \frac{0.64}{n}.
+$$ {#eq-toy-tv}
+Even with a perfect network, the error only decays like $1/n$: the sampler
+treats tokens as independent within a step, exactly the approximation
+named for $\tau$-leaping above. With $n = 1$ (fully parallel, one call) it
+is 0.64.
+
+**One corrector step.** After the last step, re-mask one of the two tokens
+at random and re-predict it with the denoiser given the other. A mismatch
+always becomes a match, and on $p_{\text{data}}$ this move is a Gibbs
+update, which leaves $p_{\text{data}}$ invariant. It is the masked
+corrector of slide 71 at the data end ($t = 1$ in flow time, $t = 0$ in
+the diffusion time of slide 71), for the price of one extra network call.
+
+The code below reproduces both claims (numpy only; it runs in about ten
+seconds):
+
+```{.python}
+import numpy as np
+
+VALS = np.array([0.4, 0.4, 0.2])    # p_data(v, v); mismatches have probability 0
+M = 3                               # index of the mask token
+
+def denoiser(X):
+    """Exact p_{1|t}(. | X) for each of the two positions."""
+    out = np.zeros((2, 3))
+    for i in range(2):
+        j = 1 - i
+        if X[i] != M:
+            out[i, X[i]] = 1.0      # visible token is copied
+        elif X[j] != M:
+            out[i, X[j]] = 1.0      # must agree with the visible one
+        else:
+            out[i] = VALS           # both masked: data marginal
+    return out
+
+def dfm_sample(n, rng, corrector=False):
+    X, h = np.array([M, M]), 1.0 / n
+    for k in range(n):
+        t = k * h
+        p = denoiser(X)             # one network call per step
+        for i in range(2):
+            if X[i] == M and rng.random() < h / (1.0 - t):
+                X[i] = rng.choice(3, p=p[i])
+    if corrector:                   # re-mask one token, re-predict it
+        i = rng.integers(2)
+        X[i] = M
+        X[i] = rng.choice(3, p=denoiser(X)[i])
+    return X
+
+def tv_to_data(samples):
+    emp = np.zeros((3, 3))
+    for a, b in samples:
+        emp[a, b] += 1
+    emp /= len(samples)
+    return 0.5 * np.abs(emp - np.diag(VALS)).sum()
+
+rng = np.random.default_rng(0)
+for n in [1, 2, 4, 8, 16, 32]:
+    pred = [dfm_sample(n, rng) for _ in range(20000)]
+    corr = [dfm_sample(n, rng, corrector=True) for _ in range(20000)]
+    print(n, 0.64 / n, tv_to_data(pred), tv_to_data(corr))
+```
+
+The output (seed 0) is summarized in @fig-toy: the simulated error follows
+@eq-toy-tv (0.639, 0.322, 0.165, 0.079, 0.042, 0.020 for
+$n = 1, \dots, 32$), and with the corrector it drops to the Monte-Carlo
+noise level (about 0.005 with 20000 samples) at every $n$, including
+$n = 1$.
+
+![Total variation between generated and data distributions in the two-token toy, with the exact denoiser. The DFM sampler follows $0.64/n$ (@eq-toy-tv): revealing correlated tokens in the same step samples them independently. One corrector step (re-mask one token, re-predict it) removes the error at the cost of one extra network call.](figures/lec19/ggred0123-toy-parallel.png){#fig-toy width=75%}
+
+The toy is extreme (perfectly correlated tokens), but the mechanism is
+general: the denoiser gives per-token marginals, and drawing several
+tokens from their marginals in one step ignores their dependence.
+$\tau$-leaping makes the steps larger without fixing this; correctors fix
+it at the price of extra calls; the next lecture's methods try to remove
+it by distillation.
+
+### Preview: the Diffusion Duality {#sec-duo}
+
+The lecture ended by announcing the modern route (slide 72; summary slide
+80). The Diffusion Duality [@sahoo2025duo] observes that uniform-state
+discrete diffusion arises from Gaussian diffusion: taking the $\arg\max$
+of a Gaussian-noised one-hot vector gives a token whose marginal
+distribution at each time is that of a uniform-state discrete diffusion
+(with a transformed noise schedule). Discrete diffusion can thus be
+connected to continuous diffusion in a latent space, and the few-step
+machinery of continuous models, in particular consistency distillation,
+can be transferred, bringing uniform-state models down to 8--16 steps.
+The details are the subject of the next lecture.
+
+## Connections and further reading
+
+* **Within the course.** DFM is flow matching [@lipman2023fm] with the
+  sample-space interpolation replaced by a probability-space interpolation;
+  @eq-marginal-velocity is the discrete twin of $x$-prediction. With a mask
+  source it reproduces masked diffusion (MD4/MDLM) run in the opposite
+  time direction, and its loss is MDLM's without the ELBO weight
+  (@prp-ce-minimizer). The kinetic-energy problem is the discrete twin of
+  the Benamou--Brenier formulation of optimal transport [@benamou2000],
+  which connects to the optimal-transport view of flows from earlier
+  lectures.
+* **Primary sources.** DFM: [@gat2024dfm]; the slides cite its Sec. 2
+  and Eq. (9) for the mixture path, Eq. (14) for the continuity equation,
+  Eqs. (16)--(17) and Table 1 for the denoiser and noise-prediction
+  velocities, and Eq. (28) with Algorithm 1 for training and sampling. Kinetic-optimal velocities and metric-induced paths:
+  [@shaul2025kinetic], Sec. 4.1 (Eqs. 22--29), with the ELBO for mixture
+  paths in Sec. 6. A parallel construction of discrete
+  flows with the detailed-balance freedom: [@campbell2024dfm]. Edit Flows:
+  [@havasi2025edit]. $\tau$-leaping and predictor--corrector for discrete
+  diffusion: [@campbell2022], Sec. 4; the original $\tau$-leaping for
+  chemical kinetics: [@gillespie2001]. Diffusion Duality: [@sahoo2025duo].
+* **Open question raised in the lecture.** Fair comparisons with AR
+  models must account for KV caching; parallel decoding has the
+  independence error of @eq-toy-tv. Both motivate the later parts of the
+  deck (block diffusion, multi-token prediction, learned unmasking order).
+
+---
+
+*Based on the scribe note of Youngmin Kim, with the materials from Wonjung Kim and Moongi Choi. Edited by Jong Chul Ye.*

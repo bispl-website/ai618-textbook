@@ -1,5 +1,5 @@
 ---
-title: "Discrete Diffusion II: Discrete Flow Matching, Kinetic-Optimal Paths, and Edit Flows"
+title: "Discrete Flow Matching, Kinetic-Optimal Paths, and Edit Flows"
 ---
 
 

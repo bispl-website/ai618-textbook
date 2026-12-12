@@ -53,7 +53,7 @@ straightening, the exact relationship to diffusion, and the Kolmogorov
 equations underneath both.
 
 **Discrete Diffusion.** What has to change when the state space is categorical:
-discrete flow matching, diffusion language models, the duality with the
+Markov chains on tokens and D3PM, discrete flow matching, diffusion language models, the duality with the
 continuous construction, and the recent large models built on it.
 
 **Alignment with Reinforcement Learning.** RLHF, DPO and GRPO, their transfer

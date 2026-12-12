@@ -1,5 +1,5 @@
 ---
-title: "Discrete Diffusion I: Markov Chains on Tokens and D3PM"
+title: "Markov Chains on Tokens and D3PM"
 ---
 
 

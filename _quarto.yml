@@ -46,9 +46,9 @@ book:
           - chapters/ch15.qmd
           - chapters/ch16.qmd
           - chapters/ch17.qmd
-          - chapters/ch18.qmd
       - part: "Discrete Diffusion"
         chapters:
+          - chapters/ch18.qmd
           - chapters/ch19.qmd
           - chapters/ch20.qmd
           - chapters/ch21.qmd

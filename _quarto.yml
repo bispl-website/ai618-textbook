@@ -72,6 +72,10 @@ format:
     include-after-body: assets/toc-float.html
   pdf:
     documentclass: scrbook
+    # KOMA leaves out \rm, \bf, \it ... unless asked; KaTeX in the HTML takes
+    # them, so a chapter with p_{\rm hit} would build in HTML and break the PDF
+    # (AI618 lec20, 2026-12-14). The scribe repo's renders pass the same option.
+    classoption: [enabledeprecatedfontcommands]
     papersize: a4
     toc: true
     toc-depth: 2

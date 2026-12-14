@@ -1,10 +1,388 @@
 ---
-title: "Diffusion Duality"
+title: "Diffusion Duality and Scaling Up"
 ---
 
-::: {.callout-note}
-## Not yet written
-Lecture 20 of AI618, given 2026-11-26. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
-:::
+
+<!--
+Lecture 20 of AI618 (2026-11-26), taught from `Part 7 - Discrete
+Diffusion_v10.pptx` slides 72-124.
+
+Built on the scribe note of Geonwoo Kim, with the materials from Junyeong
+Song.
+
+Not in any scribe note, and written for this chapter:
+* UPO — unmasking-order policy (slides 106-108)
+* OeMDM and LoMDM — learning the generation order (slides 109-110)
+* Locality bias and bell-shaped time sampling (slide 111)
+
+Written at stage 5 on 2026-12-14 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+## Overview {#sec-lec20-overview}
+
+A text diffusion model can propose many tokens at once. Its runtime still depends on how many times it has to call the denoiser, and its quality depends on which mistakes it can revisit. This lecture starts from discrete predictors and correctors, then derives the connection between Gaussian diffusion and uniform-state discrete diffusion used by Duo. The connection transfers a noise schedule, supplies soft training inputs, and gives nearby states along a shared trajectory for few-step distillation.
+
+The rest of the lecture studies other uses of parallel token prediction. Block diffusion preserves a causal order across blocks and denoises in parallel within each block. Multimodal flows refine text and images together. A diffusion model can also draft several tokens for an autoregressive target, which can verify them while preserving its own output distribution. The main discussion follows the sequence shown in the November 26 recording. Page numbers refer to the accompanying PDF [@lecture-slides, pp. 69--106 and 113--124].
+
+## Notation {#sec-lec20-notation}
+
+| Symbol | Meaning |
+|:---|:---|
+| $K$, $L$ | Vocabulary size and sequence length |
+| $e_k$, $\mathbf{x}$, $\mathbf{z}_t$ | One-hot vector for token $k$, clean token, and noisy discrete token |
+| $\mathbf{w}_t$, $\boldsymbol\epsilon$ | Gaussian latent and standard Gaussian noise |
+| $\widetilde\alpha_t$, $\alpha_t$ | Gaussian signal coefficient and discrete retention coefficient |
+| $A(\mathbf{w})$, $\mathcal T$ | One-hot argmax and the map from Gaussian to discrete coefficients |
+| $\phi$, $\Phi$ | Standard normal density and cumulative distribution function |
+| $u=\mathbf{1}/K$, $U=\mathbf{1}\mathbf{1}^{\top}/K$ | Uniform categorical probabilities and the matrix that replaces any input distribution by $u$ |
+| $R_t$, $\widehat R_t$ | Forward and reverse continuous-time Markov chain rate matrices |
+| $\mathbf{x}_\theta(\mathbf{z}_t,t)$ | Denoiser's predicted distribution over the clean token at each position |
+| $\mathrm{M}$, $x_0^i$, $x_t^i$ | Mask symbol, clean token at position $i$, and token at time $t$ in the masked-model slides |
+
+For diffusion, $t=0$ denotes clean data and $t=1$ denotes noise. The time parameter in the discrete flow-matching example runs from source at $0$ to data at $1$. We use row-vector probability evolution when multiplying transition or rate matrices, and a one-hot column vector when writing the coordinates of a latent.
+
+## Taking larger steps in a discrete sampler {#sec-lec20-corrector}
+
+A reverse continuous-time Markov chain specifies rates for possible token changes. If the outgoing rate is $r$ at the current state, Euler assigns probability $hr$ to a jump over a step of length $h$. This follows from $1-e^{-hr}=hr+O(h^2)$ for the first jump with a constant rate. Tau-leaping instead freezes the candidate transition rates for the interval and draws Poisson counts. For a single candidate with rate $r$, the probabilities of any firing and of two or more firings are $1-e^{-hr}$ and $1-e^{-hr}(1+hr)$, respectively. An implementation that rejects multiple firings updates the token with probability $hr e^{-hr}$. At $r=2$ and $h=0.1$, the three values are $0.1813$, $0.0175$, and $0.1637$, compared with Euler's $0.2$. Freezing rates lets the sampler update all positions in parallel after one denoiser call. The rates can change when other positions jump, so large steps incur approximation error [@lecture-slides, pp. 69--70; @campbell2022, Sec. 4.1].
+
+A predictor takes a step from $t$ to a lower noise level. A corrector updates a sample at the same $t$. With exact rates, $R_t^c=R_t+\widehat R_t$ has the forward marginal $q_t$ as a stationary distribution. To see this, the reverse rate between distinct states $i$ and $j$ satisfies $q_t(i)\widehat R_t(i,j)=q_t(j)R_t(j,i)$ on the support of $q_t$. Therefore
+
+$$
+\begin{aligned}
+q_t(i)R_t^c(i,j)
+ &=q_t(i)R_t(i,j)+q_t(j)R_t(j,i)\\
+ &=q_t(j)R_t^c(j,i).
+\end{aligned}
+$$ {#eq-lec20-corrector}
+
+Detailed balance implies $q_tR_t^c=0$ because each row of the generator sums to zero. The same argument shows why adding a detailed-balance rate to a probability flow leaves its prescribed marginal evolution unchanged. A corrector can re-mask a word and let the reverse step choose it again. Ordinary absorbing-mask sampling freezes a position after it is revealed. With an estimated reverse rate, stationarity is approximate, and each corrector call adds computation [@lecture-slides, p. 71; @campbell2022, Prop. 4].
+
+These options, together with the exact reveal rule and the distilled Duo sampler derived later in this chapter, are the discrete-diffusion samplers of this lecture (@tbl-lec20-partv). The reveal rule is a distinct option in its own right: *exact unmasking* reads the reveal probability $(\alpha_s-\alpha_t)/(1-\alpha_t)$ off the discrete Tweedie formula, so it is exact per token but cannot revisit a revealed position.
+
+| Method | Idea | Steps or cost | Caveat |
+|:---|:---|:---|:---|
+| Euler | each token jumps with probability $h$ times its rate | many steps | error of order $h$ |
+| Tau-leaping | Poisson count of jumps, all positions in parallel | fewer steps | multiple firings rejected |
+| Exact unmasking | reveal with probability $(\alpha_s-\alpha_t)/(1-\alpha_t)$ | exact per token | no self-correction |
+| Predictor--corrector | extra steps at fixed $t$: re-mask and re-predict | extra corrector calls | more compute |
+| Duo with distillation | uniform noise as the argmax of a Gaussian, with consistency distillation | 8 to 16 steps | uniform-state models only |
+
+: Discrete-diffusion samplers of this lecture [@lecture-slides-discrete, slide 80]. {#tbl-lec20-partv}
+
+## From a Gaussian latent to a uniform-state marginal {#sec-lec20-duality}
+
+### Why all wrong tokens are equally probable
+
+Start with $\mathbf{x}=e_k$. Let $A(\mathbf{w})=e_{\arg\max_j w_j}$, and use independent coordinates in the Gaussian noise vector. The lecture's construction is
+
+$$
+\mathbf{w}_t=\widetilde\alpha_t \mathbf{x}+\sigma_t\boldsymbol\epsilon,
+\qquad \boldsymbol\epsilon\sim\mathcal N(0,I_K),
+\qquad \sigma_t=\sqrt{1-\widetilde\alpha_t^2},
+\qquad \mathbf{z}_t=A(\mathbf{w}_t).
+$$ {#eq-lec20-gaussian}
+
+For $0\leq\widetilde\alpha_t<1$, division by the positive number $\sigma_t$ preserves the winning coordinate. After division, the true coordinate $V:=w_{t,k}/\sigma_t$ is distributed as $\mathcal N(\mu_t,1)$ with $\mu_t=\widetilde\alpha_t/\sigma_t$. Each of the other $K-1$ coordinates is standard normal and independent of $V$. Conditional on $V=v$, the probability that one competitor lies below $v$ is $\Phi(v)$. Independence makes the probability that all competitors lie below $v$ equal to $\Phi(v)^{K-1}$. Averaging over $V$ gives
+
+$$
+p_{\rm hit}(t):=\Pr(\mathbf z_t=\mathbf x\mid\mathbf x)
+ =\int_{-\infty}^{\infty} \phi(v-\mu_t)\Phi(v)^{K-1}\,dv.
+$$ {#eq-lec20-hit}
+
+Ties have probability zero. Permuting the coordinates other than $k$ leaves their joint law unchanged, so each wrong token has probability $(1-p_{\rm hit})/(K-1)$. This symmetry is why the corruption is uniform-state. To write the law as a mixture of keeping $\mathbf{x}$ and drawing a uniform token, match the mass at $k$:
+
+$$
+\begin{aligned}
+p_{\rm hit}(t) &=\alpha_t+(1-\alpha_t)/K,\\
+\alpha_t &=\mathcal T(\widetilde\alpha_t)
+  =\frac{K}{K-1}\left(p_{\rm hit}(t)-\frac{1}{K}\right),\\
+\frac{1-\alpha_t}{K} &=\frac{1-p_{\rm hit}(t)}{K-1}.
+\end{aligned}
+$$ {#eq-lec20-transform}
+
+The uniform draw can return the original token. This is why $\alpha_t$ is smaller than $p_{\rm hit}(t)$ whenever there is nonzero noise. At $\widetilde\alpha_t=0$, all $K$ coordinates are exchangeable, so $p_{\rm hit}=1/K$ and $\alpha_t=0$. At $\widetilde\alpha_t=1$ the latent is exactly $\mathbf{x}$, so $\alpha_t=1$. Between the endpoints, increasing $\widetilde\alpha_t$ increases $\mu_t$ and increases the chance of beating all competitors. The resulting pushforward is
+
+$$
+q_t(\cdot\mid\mathbf{x};\mathcal T(\widetilde\alpha_t))
+ = A_\#\widetilde q_t(\cdot\mid\mathbf{x};\widetilde\alpha_t)
+ = \operatorname{Cat}(\alpha_t\mathbf{x}+(1-\alpha_t)u).
+$$ {#eq-lec20-pushforward}
+
+Here $A_\#$ means the law of the image under $A$. The fit of the categorical law is exact at each time [@lecture-slides, pp. 72--75; @sahoo2025duo, Sec. 3.1].
+
+### Worked example and schedule transfer
+
+For $K=2$ and $\widetilde\alpha_t=0.6$, the difference of the standardized true and competing coordinates is $\mathcal N(0.75,2)$. Its mean is $0.6/0.8$ and its variance is $1+1$ because the two noises are independent. Thus $p_{\rm hit}=\Phi(0.75/\sqrt{2})\approx0.7021$, and $\alpha_t=2p_{\rm hit}-1\approx0.4041$. The same signal coefficient $0.6$ is therefore inappropriate on the discrete side. @fig-lec20-schedule plots the transformation. With a large vocabulary, the true coordinate must clear the maximum of many competitors, so much of the discrete schedule corresponds to a narrow interval at high Gaussian signal. Evaluating @eq-lec20-hit numerically makes this concrete: at $\widetilde\alpha_t=0.6,0.9,0.95,0.99$ the retention coefficient is $\alpha_t=0.404,0.856,0.969,1.000$ for $K=2$, but only $0.043,0.338,0.689,1.000$ for $K=100$ and $0.000,0.018,0.126,0.996$ for the GPT-2 vocabulary ($K=50257$). Under the linear schedule $\widetilde\alpha_t=1-t$, about 88% of the time interval then carries $\alpha_t<0.01$ for GPT-2 [@lecture-slides, p. 74; @sahoo2025duo, Sec. 4.1.2].
+
+![The induced discrete retention coefficient $\alpha_t=\mathcal T(\widetilde\alpha_t)$ as a function of Gaussian signal, computed from @eq-lec20-hit and @eq-lec20-transform for $K=2$, $100$, and $50257$. The marked point is the binary worked example ($K=2$, $\widetilde\alpha_t=0.6\to\alpha_t=0.40$). As $K$ grows, the informative range of $\widetilde\alpha_t$ shrinks toward $1$, so substantial retention begins much closer to clean data. The shaded band marks the training curriculum window $\widetilde\alpha_t\in[0.85,0.97]$ (@sec-lec20-duo).](figures/lec20/jy1559-duo-transform.png){#fig-lec20-schedule width=75%}
+
+The schedule also defines a categorical Markov sampler. The forward matrix from data to $t$ is $P_{0,t}=U+\alpha_t(I_K-U)$. Since $U^2=U$ and $U(I_K-U)=0$, the transition from $s$ to $t$ for $0\le s<t$ and $\alpha_s>0$ is
+
+$$
+P_{s,t}=U+\frac{\alpha_t}{\alpha_s}(I_K-U),\qquad
+P_{0,s}P_{s,t}=U+\alpha_t(I_K-U)=P_{0,t}.
+$$ {#eq-lec20-forward-kernel}
+
+The ratio lies in $[0,1]$ for a nonincreasing schedule, so this is a stochastic matrix. At interior times with $\alpha_t>0$ and a differentiable schedule, the off-diagonal rate is $-\alpha_t'/(K\alpha_t)$. This follows by expanding $\alpha_{t+h}/\alpha_t=1+h\alpha_t'/\alpha_t+o(h)$ in @eq-lec20-forward-kernel. Given the clean token $e_k$, Bayes' rule yields the reverse posterior for any observed $e_j$ of positive probability:
+
+$$
+q_{s\mid t}(e_i\mid e_j,e_k)
+ =\frac{P_{0,s}(k,i)P_{s,t}(i,j)}{P_{0,t}(k,j)}.
+$$ {#eq-lec20-reverse-kernel}
+
+In a generative model the clean token is unknown. One can average this posterior with a model prediction for the clean token and then sample the previous token. A finite reverse step can therefore use the transformed schedule directly, even if the training examples were produced by sampling Gaussians and taking argmax [@sahoo2025duo, Secs. 2.1 and 3.1].
+
+### What the correspondence preserves
+
+Matching $q_t$ for every $t$ leaves freedom in how the states at two times are coupled. For example, take $K=3$ and use the same Gaussian noise realization $\boldsymbol\epsilon=(0,1,2)$ at every time, with clean token $e_1$. While $\sigma_t>0$, the three scores after scaling are $(\mu_t,1,2)$. When denoising raises $\mu_t$ through $2$, the winner jumps directly from $e_3$ to $e_1$. The winner never visits $e_2$ in between. In fact, for any fixed noise vector, the order of all wrong coordinates is constant on this path. In contrast, a uniform-state Markov kernel with $\alpha_t/\alpha_s<1$ can transfer mass between any two distinct tokens. Its transitions cannot in general be identified with those of the shared-noise path.
+
+The same problem occurs when projecting a Gaussian Markov process. Two Gaussian vectors with the same winning coordinate can have very different gaps between their two largest scores. Their chances of leaving the current argmax cell depend on those gaps. A marginal-preserving categorical reverse kernel can still be constructed by conditioning on the current argmax cell, averaging the Gaussian transition over the latent within that cell, and projecting the next state. This construction integrates out the unavailable continuous information at each step [@sahoo2025duo, Sec. 3.2 and Apps. A.3--A.4]. In the trajectory comparison in the lecture, AR fills in tokens from left to right, plain masked diffusion reveals them in a flexible order and freezes them, and uniform-state reverse sampling can repeatedly revise a position [@lecture-slides, p. 75].
+
+## Duo training and few-step sampling {#sec-lec20-duo}
+
+### The discrete objective and the Gaussian curriculum
+
+Slide 76 puts the discrete evidence lower bound (ELBO) above the Gaussian bound. A way to see the inequality is to keep the observed token fixed and compare two variational descriptions of the same model. If $P$ is its continuous latent posterior, $Q$ is a variational posterior, and $A$ is the coarsening map, the relative entropy chain rule gives
+
+$$
+D_{\rm KL}(Q\,\Vert\,P)=D_{\rm KL}(A_\#Q\,\Vert\,A_\#P)
+ +\mathbb E_{z\sim A_\#Q}
+  D_{\rm KL}\bigl(Q(\cdot\mid A=z)\,\Vert\,P(\cdot\mid A=z)\bigr).
+$$ {#eq-lec20-elbo}
+
+For finite KL the final term is nonnegative. Since an ELBO is the log evidence minus a posterior KL, coarsening in this matched comparison can tighten the bound. The comparison requires the induced coarse distributions. The density of a continuous latent at one vector and the mass of a discrete token are different quantities. Duo uses a discrete denoising loss for the text model [@lecture-slides, p. 76; @sahoo2025duo, Secs. 3.2--3.3].
+
+By @eq-lec20-pushforward, drawing a hard training token as $A(\mathbf w_t)$ produces the same expectation for any integrable function of that token as drawing it directly from $q_t$. Duo changes the denoiser's *input* during a first training phase. With embedding $E_j$ for token $j$, the input embedding becomes
+
+$$
+s_{\tau,j}(\mathbf{w})
+ =\frac{\exp(w_j/\tau)}{\sum_m\exp(w_m/\tau)},\qquad
+E(\mathbf w,\tau)=\sum_{j=1}^K s_{\tau,j}(\mathbf w)E_j.
+$$ {#eq-lec20-soft-input}
+
+Dividing numerator and denominator by $\exp(\max_j w_j/\tau)$ shows that every losing weight tends to zero as $\tau\to0^+$. At positive temperature, the winning coordinate and its nearest competitors can all contribute to the embedding. The discrete loss still uses $A(\mathbf w_t)$ as the discrete state and $\alpha_t=\mathcal{T}(\widetilde\alpha_t)$ as its coefficient. Giving the network additional Gaussian information and truncating the training time range changes the exact discrete objective. The paper's LM1B curriculum uses $\tau=0.001$ for its first 500,000 steps, with $t\in[0.03,0.15]$ in Gaussian time, and then switches to hard discrete inputs. The slide's variance plot is for the sum over the 100 most variable weights. Its reductions refer to those gradients, rather than every parameter's variance [@lecture-slides, pp. 76 and 78; @sahoo2025duo, Secs. 4.1 and 5.1].
+
+### Discrete consistency distillation
+
+Choose a clean training sequence $\mathbf{x}^{1:L}$ and draw one independent Gaussian vector $\boldsymbol\epsilon^\ell$ for each position. Reuse that vector at all times for position $\ell$. To form the teacher and student inputs, evaluate
+
+$$
+\mathbf z_a^\ell=A\!\left(\widetilde\alpha_a\mathbf{x}^\ell
+       +\sqrt{1-\widetilde\alpha_a^2}\,\boldsymbol\epsilon^\ell\right),
+\qquad a\in\{s,t\},\qquad s=\max(0,t-\delta).
+$$ {#eq-lec20-ddt}
+
+Each input has the correct one-time corruption law. Sharing the noise gives a nearby pair on one deterministic trajectory conditional on the data and noise. Independently resampling the noise at $s$ could also give the right marginals, but it would pair states from different trajectories. The student starts from the noisier $\mathbf{z}_t$ and learns to make the clean-token predictions of the teacher at $\mathbf{z}_s$:
+
+$$
+\mathcal L_{\rm DCD}(\theta;\theta^-)
+ =\sum_{\ell=1}^L D_{\rm KL}\!\left(
+ \mathbf{x}_\theta^\ell(\mathbf z_t^{1:L},t)\,
+ \middle\Vert\,\mathbf{x}_{\theta^-}^\ell(\mathbf z_s^{1:L},s)\right).
+$$ {#eq-lec20-dcd}
+
+The KL compares distributions on clean tokens position by position. Its minimum is zero when the distributions match. The teacher is held fixed within each round. The paper distinguishes the frozen teacher snapshot from the moving average of the student weights, which it maintains during optimization and returns. The interval $\delta$ doubles between rounds to train for successively larger jumps. At generation time the model starts from noise, with neither the clean token nor the particular training trajectory available. Its learned prediction is used with a discrete sampler on a coarser reverse time grid. A uniform-state marginal by itself specifies no deterministic path. The shared Gaussian construction supplies one, and its restricted path behavior explains why a projected training path and the sampled reverse chain serve different purposes [@lecture-slides, p. 77; @sahoo2025duo, Sec. 4.2 and Algorithm 1].
+
+### How to read the results
+
+The LM1B table on page 78 reports held-out model perplexity. Duo reaches 33.7 on packed LM1B, compared with 36.7 for UDLM and 31.8 for absorbing-state MDLM. The paper reports that Duo already reaches 35.2 after about 510,000 training steps, while the cited UDLM result uses one million steps. The speed comparison here is in training steps to a comparable perplexity, alongside the measured decrease in gradient variance [@lecture-slides, p. 78; @sahoo2025duo, Sec. 5.1 and Tables 1 and 3].
+
+@tbl-lec20-duo gives the OpenWebText generation comparison shown in class. Here generative perplexity measures the likelihood of generated text under an external language model. Sample entropy serves as a complementary diversity diagnostic. Greedy-tail chooses the highest-probability token at the last step and samples stochastically at the other steps.
+
+| Duo setting | Reverse steps | Generative perplexity | Sample entropy |
+|:---|---:|---:|---:|
+| Base, ancestral | 1,024 | 77.69 | 5.55 |
+| Distilled, ancestral | 16 | 75.24 | 5.53 |
+| Distilled, greedy-tail | 8 | 69.58 | 5.30 |
+
+: OpenWebText results. The 16-step comparison retains the same sampling rule. The 8-step comparison also changes the final decoding rule. Data from [@lecture-slides, pp. 77--79; @sahoo2025duo, Sec. 5.2 and App. D.3]. {#tbl-lec20-duo}
+
+The ancestral comparison uses $1024/16=64$ times fewer steps. The greedy-tail comparison uses $1024/8=128$ times fewer, with lower entropy. These are counts of reverse evaluations rather than wall-clock ratios. In the lecture's sampler comparison, Euler and tau-leaping change the numerical step, a corrector adds work at fixed time, and Duo distills the model so a coarse reverse grid remains useful. For a still-masked token, the exact conditional probability of revealing it by $s<t$ is $(\alpha_s-\alpha_t)/(1-\alpha_t)$ under independent absorbing corruption. This probability is available without the Duo construction, and an ordinary reveal fixes that token [@lecture-slides, pp. 70 and 80].
+
+## Diffusion language models at scale {#sec-lec20-language-models}
+
+Much of this scaling work is industrial, and most of it keeps the masked cross-entropy loss while varying initialization, attention mask, data, and post-training; none of these models adopts Duo's uniform-state process. The lecture's timeline starts from D3PM (2021), adds SEDD, MDLM, MD4, and discrete flow matching in 2024, the first 7B and 8B models LLaDA and Dream in early 2025, LLaDA 2.0 at 100B later that year, and in 2026 token editing (LLaDA 2.1), Mercury 2, LoMDM, and models that mix autoregressive and diffusion decoding such as Uno and Nemotron-Labs-Diffusion [@lecture-slides-discrete, slide 82].
+
+### LLaDA, Dream, and the masked training objective
+
+LLaDA pretrains a masked-token predictor from scratch. Given a clean sequence $x_0$, draw one noise level $t$ uniformly on $[0,1]$, and independently replace each token by $\mathrm{M}$ with probability $t$. The network sees the resulting sequence $x_t$ with bidirectional attention. The page 85 loss is
+
+$$
+\mathcal L(\theta)=-\mathbb E_{t,x_0,x_t}\left[
+ \frac{1}{t}\sum_{i=1}^L\mathbf{1}\{x_t^i=\mathrm M\}
+ \log p_\theta(x_0^i\mid x_t)\right].
+$$ {#eq-lec20-llada}
+
+The indicator selects positions for which prediction is required. The $1/t$ factor can be seen from the absorbing transition. Given that a token is masked at $t$, its original masking time is uniform on $[0,t]$ for the linear schedule. Reversing by $h$ reveals it with probability $h/t$. In the local reverse-chain KL, the true and modeled distributions give the same mass $1-h/t$ to keeping the mask. Their remaining mass $h/t$ multiplies the cross-entropy of the clean token. Dividing this contribution by $h$ and integrating over time yields the weight in @eq-lec20-llada. The integral uses $t>0$ almost surely. In supervised fine-tuning the prompt stays visible and only the response positions can be masked. At generation time, the response starts fully masked, the model predicts masked positions in parallel, and a sampler selects which candidates to keep [@lecture-slides, pp. 82--85; @nie2025llada].
+
+Dream 7B begins from autoregressive weights. In a next-token model the output at index $i-1$ predicts the token at $i$. Dream preserves this shift while changing the attention pattern to use the noisy sequence bidirectionally. Retaining the shift preserves the association between pretrained output positions and the tokens they are supposed to predict. Dream also weights the masked-token loss by a function $w(t,x_t,i)$ so tokens with different visible context can receive different effective noise treatment, even at the same sequence-level $t$. The slides use the model to illustrate arbitrary-order generation, infilling, and stronger planning results on examples such as Sudoku [@lecture-slides, pp. 86--89; @ye2025dream, Sec. 4].
+
+### Generate across blocks and denoise within a block
+
+Write a sequence as blocks $x^{[1]},\ldots,x^{[B]}$. Block diffusion factorizes its likelihood as
+
+$$
+p_\theta(x)=\prod_{b=1}^B p_\theta(x^{[b]}\mid x^{[1:b-1]}).
+$$ {#eq-lec20-block}
+
+The conditional for each block is itself a diffusion model. Its denoiser sees the already completed prefix and the noisy current block. The masked loss is consequently a sum of within-block losses of the form in @eq-lec20-llada, each conditioned on a clean prefix. In a suitable block-causal attention pattern, completed blocks do not attend to future blocks. Their key and value tensors remain valid during subsequent denoising and can be cached. The current block changes, so its corresponding tensors must be refreshed.
+
+Writing the block-organized masked loss with blocks $k$ and within-block positions $i$,
+
+$$
+\mathcal L_{\rm BDLM}=\mathbb E_{t,x_0,x_t}\left[\frac{-\alpha_t'}{1-\alpha_t}\sum_{k}\sum_{i}\mathbf 1\{x_{t,k}^i=\mathrm M\}\bigl(-\log p_\theta(x_{0,k}^i\mid x_{0,<k},x_{t,k})\bigr)\right],
+$$ {#eq-lec20-bdlm}
+
+the two extreme block sizes can be read off. With one block, $x_{0,<k}$ is empty and $x_{t,k}=x_t$, so @eq-lec20-bdlm is the full-sequence masked loss and coincides with @eq-lec20-llada under $\alpha_t=1-t$. With block size $1$, each block is a single token masked with probability $1-\alpha_t$; averaging over the mask and then over $t\sim U[0,1]$, the block-$k$ term is
+
+$$
+\mathbb E_t\!\left[\frac{-\alpha_t'}{1-\alpha_t}(1-\alpha_t)\right]\bigl(-\log p_\theta(x_{0,k}\mid x_{0,<k})\bigr)=-\log p_\theta(x_{0,k}\mid x_{0,<k}),
+$$ {#eq-lec20-bdlm-ar}
+
+because $\int_0^1-\alpha_t'\,dt=\alpha_0-\alpha_1=1$ for any schedule. Summed over $k$ this is the autoregressive negative log-likelihood. So a block of one token gives an autoregressive factorization, one block spanning the sequence gives the full-sequence diffusion setting, and intermediate sizes permit parallel token updates while retaining a persistent prefix cache and allowing the model to stop after a block [@lecture-slides, pp. 90--91; @arriola2025block; @bie2025llada2].
+
+LLaDA 2.0 uses these block sizes as a training curriculum to convert a pretrained autoregressive model. The slides show block sizes growing through $1,4,32,64,4096$, a stable full-sequence masked stage, and a return to small blocks. Supervised fine-tuning and confidence-aware parallel training follow the conversion, with preference optimization in the full pipeline. The 100B mixture-of-experts model is the scale example. The LLaDA 2.0 and Seed Diffusion results illustrate accuracy and throughput as separate axes. A reported tokens-per-second result depends on the benchmark and on the hardware, batch conditions, and decoding configuration [@lecture-slides, pp. 91--94; @bie2025llada2; @seed2025diffusion].
+
+### Post-training and multimodal generation
+
+The d1 case starts with supervised reasoning examples and then uses diffu-GRPO. For a prompt, sample a group of completions and use the reward relative to the group to estimate each completion's advantage. The policy update clips a new-to-old probability ratio and regularizes toward a reference policy. A masked model does not expose the usual AR token probabilities given the clean left prefix. The slide's ratio uses estimates from masked inputs instead. For example, with a sampled masked prompt $q'$, let $r=\phi^{\pi_\theta}(o^i\mid q')/\phi^{\pi_{\rm old}}(o^i\mid q')$, where $\phi^\pi$ is the method's estimated probability for a completion token. The term $\min(rA,\operatorname{clip}(r,1-\epsilon,1+\epsilon)A)$ limits the benefit of driving the ratio past the clip range in the reward-favored direction. The reported accuracies improve from $78.2$ to $82.1$ on GSM8K and from $20.7$ to $42.2$ on Countdown for the configurations in the slide [@lecture-slides, pp. 95--96; @zhao2025d1, Fig. 1].
+
+The next examples change the state space and the operations available to a generator.
+
+- **MMaDA** represents image codes and text tokens in a shared discrete diffusion architecture. It pretrains on language, multimodal understanding, and image generation, then adds mixed reasoning fine-tuning and a reward stage with modality-appropriate signals. Masked denoising supports a common training and generation procedure for the different outputs [@lecture-slides, pp. 97--98; @yang2025mmada].
+- **FUDOKI** uses discrete flow matching with kinetic-optimal velocities. In the flow convention of these slides, a bidirectional model predicts endpoint tokens through $p^\theta_{1\mid t}(x_1^i\mid x_t)$, trained by summing their negative log probabilities over positions. Inference uses its predictions to form transition rates. The diagram on page 101 contrasts fixing an unmasked position with keeping that position eligible for a later substitution. This makes revision possible in text and discrete image codes [@lecture-slides, pp. 99--101; @wang2025fudoki, Fig. 3].
+- **OneFlow** combines an insertion-based Edit Flow for discrete text with flow matching on continuous image latents. The sequence state can grow, so the positions and number of images need not be fixed up front. Training deletes text tokens and image slots as part of the input corruption rather than reserving a mask at every absent position. During generation it can insert another text element or image slot and refine the image latent while generating surrounding text [@lecture-slides, pp. 102--105; @nguyen2025oneflow, Figs. 1 and 11].
+
+Duo, FUDOKI, and OneFlow therefore exploit different properties of their state spaces. Duo keeps fixed positions but permits token substitution in the uniform-state reverse chain. FUDOKI chooses substitution rates through a flow. OneFlow also changes sequence length via insertion.
+
+## Predicting and verifying multiple tokens {#sec-lec20-speculation}
+
+### Multi-token prediction
+
+An autoregressive LLM ordinarily evaluates one next-token head during decoding. Multi-token prediction trains a shared trunk with additional heads that predict later tokens. If $h_i$ is the representation of prefix $x_{\le i}$, a loss with $n$ heads has the form
+
+$$
+\mathcal L_{\rm MTP}=-\sum_i\sum_{j=1}^n\log p_j(x_{i+j}\mid h_i),
+$$ {#eq-lec20-mtp}
+
+with terms outside the sequence omitted. Each auxiliary head supplies training signal about a different future offset. These predictions can be used for drafting, or the model can decode with its ordinary next-token head. Independent predictions at later offsets need not form a coherent sequential continuation. DeepSeek-V3 uses successive MTP modules with shared embeddings and output projection and supplies each stage with the intervening token during training [@lecture-slides, pp. 113--115; @gloeckle2024mtp; @deepseek2024v3].
+
+### Why speculative verification is lossless
+
+Let $q$ be a proposal distribution for one next token given a fixed prefix and $p$ the target distribution for the same prefix. A proposed token $a\sim q$ is accepted with probability $\min(1,p(a)/q(a))$. The ratio is required only on outcomes that $q$ can propose. The probability mass of accepted copies of token $a$ is exactly
+
+$$
+q(a)\min\!\left(1,\frac{p(a)}{q(a)}\right)=\min(q(a),p(a)).
+$$ {#eq-lec20-spec-accept}
+
+Thus the total rejection probability is $r=1-\sum_a\min(q(a),p(a))$. The identity $p(a)-\min(q(a),p(a))=[p(a)-q(a)]_+$ gives $r=\sum_a[p(a)-q(a)]_+$. On rejection, return a token from the normalized residual $[p-q]_+/r$. If $r=0$, no replacement is needed. The resulting probability for token $a$ is
+
+$$
+\min(q(a),p(a))+r\frac{[p(a)-q(a)]_+}{r}=p(a)
+\qquad (r>0).
+$$ {#eq-lec20-spec-exact}
+
+For example, let $p=(0.60,0.30,0.10)$ and $q=(0.30,0.40,0.30)$ over three tokens. The acceptance probabilities are $1,0.75,1/3$, so the accepted mass is $(0.30,0.30,0.10)$. The remaining mass $0.30$ belongs entirely to the first token and gets restored upon rejection. @fig-lec20-spec shows the mass transfer.
+
+![Accepted mass is shared by the proposal and target. Rejection removes the proposal's excess mass on B and C. Resampling restores the target's missing mass on A.](figures/lec20/bigbear1655-speculative-mass.png){#fig-lec20-spec width=90%}
+
+For a draft block, the causal target computes the conditional distribution at each proposed prefix in one teacher-forced pass. The sampler visits the draft positions in prefix order. At the first rejection it draws the correction token and discards the subsequent draft suffix, since the suffix was proposed and scored under a prefix that is no longer valid. Applying @eq-lec20-spec-exact conditionally at each visited prefix preserves the autoregressive distribution. The guarantee requires the verifier to use the proposal probabilities corresponding to the actual draft law and the appropriate residual rule. A confidence threshold by itself supplies no such guarantee [@lecture-slides, p. 116; @leviathan2023spec].
+
+The proof establishes exactness; it remains to quantify the gain. Assume each drafted token is accepted independently with the same rate $\bar a$, and let $k$ be the number drafted per target call. The count $N\le k$ accepted before the first rejection satisfies $\Pr(N\ge j)=\bar a^{\,j}$, and each target call returns $N+1$ tokens --- the accepted ones plus the resampled token, or the free token available after a full acceptance. Hence
+
+$$
+\mathbb E[\text{tokens per call}]=\mathbb E[N+1]=\sum_{j=0}^{k}\bar a^{\,j}=\frac{1-\bar a^{\,k+1}}{1-\bar a},
+$$ {#eq-lec20-expected}
+
+which is $2.77$ at $\bar a=0.7$ and $k=4$. If one draft call costs $c$ target calls, a round costs $kc+1$ target calls, so the expected wall-clock speed-up is $(1-\bar a^{\,k+1})/[(1-\bar a)(kc+1)]$, for instance $2.77/1.2\approx2.3\times$ at $c=0.05$. A better drafter (larger $\bar a$) and a cheaper one (smaller $c$) both help [@leviathan2023spec].
+
+### Diffusion as the drafter
+
+DiffuSpec uses a pretrained Dream-7B to propose a block and a Qwen2.5-32B target to verify it. Bidirectional proposal scores can favor tokens that look plausible in isolation but form a weak left-to-right continuation. The lecture's lattice example uses causal-consistency path search to rank candidate paths with diffusion scores and an $n$-gram model, and adaptive draft length to use recent acceptance as feedback. The cited Spec-Bench comparison reports 6.99 accepted tokens and $3.08\times$ wall-clock speedup in its setting [@lecture-slides, p. 117; @li2025diffuspec].
+
+Nemotron-Labs-Diffusion trains a single model with AR and block-diffusion modes. In self-speculation the diffusion mode proposes a block, the AR mode verifies it, and compatible computations can share a KV cache. Its slide reports average acceptance lengths of 5.46--6.82 tokens in the cited comparison. Uno keeps separate AR and lightweight diffusion weights within one augmented model. The diffusion weights learn to draft blocks through distillation from the AR model, and the $\Psi$-Spec sampler uses the AR distribution as the target. The cited experiments report speedups of up to $3\times$ over the base autoregressive model. The guarantee concerns the output distribution under the exact verification rule, while the speed depends on draft quality and verification cost [@lecture-slides, pp. 118--119; @fu2026nemotron; @sahoo2026uno].
+
+LLaDA 2.1 instead revisits an already filled token when its token-to-token editing criterion is met, and reveals masks with a separate threshold. A lower mask-to-token threshold drafts more aggressively, with later editing intended to fix mistakes. This kind of approximate parallel decoding has a different purpose from exact AR verification. The lecture ends by comparing two uses of diffusion: generating from a diffusion model's own reverse process, and drafting to accelerate sampling from an autoregressive target [@lecture-slides, pp. 120--124; @bie2026llada21].
+
+@tbl-lec20-approaches collects these methods by which model drafts, which verifies, whether the output distribution is preserved, and the reported gain. Every row but the last checks its draft against an autoregressive target, so the output is exact; the last drafts aggressively and relies on later editing, so it is only approximate. The gains are quoted in different units and should not be compared directly.
+
+| Approach | Drafts with | Verified by | Lossless? | Reported gain |
+|:---|:---|:---|:---|:---|
+| Multi-token prediction | extra heads or MTP modules | same model | yes, with verification | about 3$\times$ (4-token, code); DeepSeek-V3 1.8$\times$ tokens/s |
+| Speculative decoding | small AR model, EAGLE, Medusa | target AR model | yes | depends on acceptance |
+| Diffusion drafter | dLLM block (DiffuSpec) | target AR model | yes | 3.08$\times$ (Spec-Bench) |
+| Self-speculation | diffusion mode of the same model | AR mode | yes | acceptance 5.5 to 6.8 tokens |
+| Uno | diffusion weights | AR weights | yes | up to 3$\times$ |
+| Parallel dLLM decoding | confidence thresholds (and token editing) | --- | no (approximate) | LLaDA 2.1: 663 to 892 tokens/s |
+
+: Ways to produce many tokens per step [@lecture-slides-discrete, slide 121]. {#tbl-lec20-approaches}
+
+## Summary {#sec-lec20-summary}
+
+Two comparisons close the lecture. @tbl-lec20-ar-vs-dlm sets the autoregressive and masked diffusion families side by side, making concrete the two uses of diffusion contrasted above: an autoregressive model factorizes left to right and decodes one token per call with a free key-value cache and an exact likelihood, while a masked diffusion model unmasks in any order, decodes many tokens per call, and trades exactness for parallel decoding, infilling, and planning.
+
+| | Autoregressive LM | Masked diffusion LM |
+|:---|:---|:---|
+| Factorization | left to right, $p(x)=\prod_i p(x_i\mid x_{<i})$ | any order, by iterative unmasking |
+| Tokens per network call | 1 | many (parallel decoding) |
+| Attention | causal, so the KV cache comes for free | bidirectional, so caching needs blocks or approximation |
+| Training signal | every position, every step | masked positions only, weighted by $w(t)$ |
+| Likelihood | exact | lower bound (ELBO); its negative bounds the NLL from above |
+| Strengths | mature recipes, best perplexity | parallel decoding, infilling, reversal reasoning, global planning, controllability |
+| Weaknesses | sequential latency, reversal curse | fixed length, quality drops with too few steps, cannot revise unmasked tokens |
+
+: Autoregressive and masked diffusion language models compared [@lecture-slides-discrete, slide 122]. {#tbl-lec20-ar-vs-dlm}
+
+@tbl-lec20-map then maps the whole discrete-diffusion part of the course. D3PM, SEDD, and MDLM start from different derivations but converge on a similar weighted cross-entropy; discrete flow matching is more general, covering uniform and masked processes and arbitrary couplings; kinetic-optimal flow matching shapes the velocity with prior knowledge of the path; Edit Flows add insertion, deletion, and substitution; and Duo links uniform-state diffusion to Gaussian diffusion through the argmax.
+
+| Method | Year | What the network learns | Noise or path | Note |
+|:---|:---|:---|:---|:---|
+| D3PM | 2021 | posterior over clean tokens $\hat x_0$ | absorbing, uniform, ... | discrete time |
+| SEDD | 2024 | concrete score $p_t(y)/p_t(x)$ | absorbing, uniform | score entropy loss |
+| MD4 / MDLM | 2024 | $\hat x_0$ via weighted masked cross-entropy | absorbing (mask) | simple ELBO |
+| Discrete FM | 2024 | posterior $p_{1\mid t}$, turned into a probability velocity | mask or any coupling | flow matching view |
+| Kinetic-optimal DFM | 2024 | posterior on kinetic-optimal paths | metric-induced | beyond masking |
+| Edit Flows | 2025 | rates of insertion, deletion, substitution | edit operations | variable length |
+| Duo | 2025 | $\hat x_0$ and consistency distillation | uniform (Gaussian argmax) | few-step |
+| LLaDA / Dream / LLaDA 2.x | 2025-26 | masked-token predictor, 7B to 100B | absorbing, block diffusion | AR initialization, token editing |
+| UPO / LoMDM | 2025-26 | unmasking policy, per-token schedule | absorbing, learned order | BISPL, KAIST |
+| MTP / speculative decoding / Uno | 2024-26 | several future tokens and verification | AR target model | lossless speed-up |
+
+: Method map of discrete diffusion [@lecture-slides-discrete, slide 123]. {#tbl-lec20-map}
+
+## Advanced topics {#sec-lec20-advanced}
+
+### The conditional probability-flow trajectory
+
+For a fixed clean token $\mathbf{x}$ and $0<\sigma_t$, the shared-noise path follows an ordinary differential equation. Differentiating @eq-lec20-gaussian with $\boldsymbol\epsilon$ held fixed and eliminating it with $\boldsymbol\epsilon=(\mathbf{w}_t-\widetilde\alpha_t\mathbf{x})/\sigma_t$ gives
+
+$$
+\frac{d\mathbf{w}_t}{dt}=\widetilde\alpha_t'\mathbf{x}
+ +\frac{\sigma_t'}{\sigma_t}(\mathbf{w}_t-\widetilde\alpha_t\mathbf{x}).
+$$ {#eq-lec20-conditional-flow}
+
+Along this field, the standardized displacement from the Gaussian mean has derivative zero. Thus integration from either time reproduces the very same noise realization, and with it the correct conditional Gaussian marginals. The field conditions on the clean token, which is available when constructing distillation pairs. The student denoiser still receives only the noisy discrete state [@sahoo2025duo, App. B.2.1].
+
+### The marginally correct reverse sampler
+
+The sampler correspondence can be written directly using argmax cells $C_j=\{w:A(w)=e_j\}$. Let $\bar p_t$ be a Gaussian-space model marginal and $\bar p_{s\mid t}$ its reverse kernel. If $\bar p_t(C_j)>0$, define
+
+$$
+P_{s\mid t}^{\rm disc}(i\mid j)=
+\frac{\int_{C_j} \bar p_{s\mid t}(C_i\mid w)\,\bar p_t(dw)}{\bar p_t(C_j)}.
+$$ {#eq-lec20-matched-reverse}
+
+The kernel is a conditional expectation of the next projected state. It sums to one over $i$ because the cells partition the continuous space up to the assigned ties. Weighting by the projected marginal at $t$ cancels the denominator. Summing over $j$ then integrates over all $w$ and gives $\bar p_s(C_i)$. Iterating the construction therefore preserves projected marginals. It requires a conditional average over continuous latents and provides no general identification of the full projected trajectory with the uniform-state chain [@sahoo2025duo, Sec. 3.2 and App. A.4].
+
+### Choosing a generation order
+
+The recording passes quickly through the generation-order slides before moving into multi-token prediction. For further reading, a masked model can score every currently masked position in one call, while the sampler decides which positions to reveal. UPO learns that decision with a policy over positions while keeping the denoiser fixed. OeMDM represents shared, staggered, and blockwise orderings through position-dependent retention coefficients $\alpha^{(i)}(t)$. LoMDM learns those schedules jointly with the denoiser [@lecture-slides, pp. 106--110; @hong2026upo; @hong2026order].
+
+Two related training results concern context and depth. At high noise, a masked sequence often hides the nearby tokens that would give evidence about the answer. Giving more training weight to intermediate noise can improve the frequency of informative examples. LoopMDM reuses a subset of Transformer layers to increase the effective depth without adding a fresh parameter set for each repetition [@lecture-slides, pp. 111--112; @hong2026training; @lee2026loop].
+
+---
+
+*Based on the scribe note of Geonwoo Kim, with the materials from Junyeong Song. Edited by Jong Chul Ye.*

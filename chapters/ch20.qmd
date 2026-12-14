@@ -1,5 +1,5 @@
 ---
-title: "Discrete Flow Matching, Kinetic-Optimal Paths, and Edit Flows"
+title: "Discrete Flow Matching: Probability Velocities, Kinetic-Optimal Paths, and CTMC Samplers"
 ---
 
 
@@ -1150,4 +1150,4 @@ The details are the subject of the next lecture.
 
 ---
 
-*Based on the scribe note of Youngmin Kim, with the materials from Wonjung Kim and Moongi Choi. Edited by Jong Chul Ye.*
+*Based on the scribe note of Jiwoo Shin, with the materials from Youngmin Kim, Moongi Choi and Wonjung Kim. Edited by Jong Chul Ye.*

@@ -1,10 +1,1865 @@
 ---
-title: "RL Review: RLHF, DPO, DDPO and GRPO"
+title: "Reinforcement Learning Basics: From the Bellman Equation to PPO and GRPO"
 ---
 
-::: {.callout-note}
-## Not yet written
-Lecture 22 of AI618, given 2026-12-03. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
+
+<!--
+Lecture 22 of AI618 (2026-12-03), taught from `Part 10 - Alignment of
+Diffusion and Flow Models_v7.pptx` slides 32-52.
+
+Built on the scribe note of Chaebeen Bang, with the materials from Gyuseong
+Lee, Junhyeok Yang.
+
+Written at stage 5 on 2026-12-19 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+## Overview {#sec-ch23-overview}
+
+The previous lecture framed the alignment of a pretrained generative model
+as a *stochastic optimal control* (SOC) problem: we steer a pretrained
+sampler with a control $u$ so that its samples obtain a high reward without
+moving too far from the pretrained distribution. Two tools came out of that
+lecture. Pontryagin's principle (PMP) gives necessary conditions for an optimal
+control, and the Hamilton--Jacobi--Bellman (HJB) equation characterises the
+*value function* $V(t, x)$, whose negative gradient is the optimal control.
+The difficulty is that $V$ solves a nonlinear partial differential equation,
+and in the stochastic case every evaluation of it hides an expectation over
+whole trajectories. As the lecture put it, how to estimate the value (or its
+gradient) is the main research question of the field.
+
+This lecture looks at the same question from the discrete, Markov-chain side.
+DDPM-type models already generate by a sequence of Markov transitions, and a
+Markov chain with actions and rewards is a *Markov decision process* (MDP),
+which is the setting of reinforcement learning (RL). The lecture follows the
+path the field itself took:
+
+1. a recap of the HJB equation and of PMP versus HJB, with dynamic
+   programming as the common idea (@sec-hjb);
+2. the MDP, returns and value functions, and the Bellman equations, which are
+   the discrete-time analogue of HJB (@sec-mdp, @sec-returns-values, @sec-hjb-vs-bellman);
+3. *value-based* RL: Q-learning and the deep Q-network (DQN), which learn the
+   action-value function and act greedily on it (@sec-qlearning);
+4. *policy-based* RL: the policy gradient, REINFORCE with a baseline, the
+   importance-sampling (ratio) form of the objective, and actor-critic
+   (@sec-pg, @sec-reinforce);
+5. the trust-region family that made the ratio form stable --- TRPO and PPO
+   --- and GRPO, which removes the value network by comparing a group of
+   samples for the same prompt (@sec-ppo, @sec-grpo).
+
+GRPO is today the main workhorse for aligning language models, and the next
+lectures use it, and its relatives, for diffusion and flow models. After
+reading this chapter you should be able to derive the Bellman equations from
+the definition of the return, explain why Q-learning's sample backup is an
+unbiased target, derive the policy gradient and the conditions under which a
+baseline leaves it unbiased, tell the original objective apart from the
+importance-sampling surrogate, rewrite the PPO objective case by case
+(including as a hinge loss), and compute a GRPO update by hand.
+
+*Scope.* The note follows the slides of the lecture [@coqls1229-slides],
+slides 27 to 49, which is what the lecture covered, and keeps their order and
+notation. The lecture plan for this session also listed reward modelling from
+preferences (Bradley--Terry), DPO and reward hacking; the lecture did not
+reach these topics, and they are not treated here. Reward
+over-optimisation appears only as the motivation for the KL penalty, as on
+slide 49.
+
+*What is added.* Derivations that the slides state without proof are filled
+in within the main text, with their assumptions. Material that goes beyond
+the lecture --- numerical experiments, a closed-form HJB example, and
+further analysis of GRPO's group baseline and KL estimator --- is collected
+in @sec-ch23-beyond, and @sec-ch23-repro lists the settings needed to repeat it. @sec-ch23-worked contains two short programs for the examples of
+the main text. The slides borrow notation from several sources, so a few
+symbols are overloaded; @sec-ch23-notation lists them and the text says whenever
+a symbol changes meaning.
+
+## Notation {#sec-ch23-notation}
+
+| Symbol | Meaning | Where |
+|---|---|---|
+| $x(t)$, $u(t)$ | state and control of a continuous-time system | HJB |
+| $f(t, x, u)$ | drift, $\dot x = f$ | HJB, PMP |
+| $R(t, x, u)$, $\Phi(x)$ | running cost and terminal cost | HJB |
+| $J(u)$, $V(t, x)$ | cost functional; value function (minimum cost-to-go) | HJB |
+| $H(x, u, p)$, $p(t)$ | Hamiltonian and adjoint (co-)state | PMP |
+| $S_t, A_t, R_{t+1}$ | state, action, and the reward that *follows* $A_t$ | MDP |
+| $p(s', r \mid s, a)$ | joint law of next state and reward | MDP |
+| $r(s, a)$, $p(s' \mid s, a)$ | expected reward; state-transition probability | MDP |
+| $\pi(a \mid s)$ | policy | throughout |
+| $\gamma$ | discount factor; $\gamma < 1$ for an infinite horizon, $\gamma \le 1$ for a finite horizon $T$ | throughout |
+| $G_t$ | discounted return from step $t$ | MDP |
+| $d_\gamma^\pi$ | normalised discounted state-visitation distribution | policy gradient |
+| $L_{\theta_{\text{old}}}(\theta)$ | importance-sampling surrogate built from $\pi_{\theta_{\text{old}}}$ | ratio objective, TRPO, PPO |
+| $v_\pi, q_\pi$; $v_*, q_*$ | state- and action-value functions; their optimal versions | Bellman |
+| $\mathcal{T}$, $\widehat{\mathcal{T}}$ | Bellman optimality operator and its one-sample version | Q-learning |
+| $Q(s, a; \theta)$, $\theta^-$ | Q-network and target-network parameters | DQN |
+| $\tau$, $p_\theta(\tau)$, $R(\tau)$ | trajectory, its probability under $\pi_\theta$, its return | policy gradient |
+| $r_t$ | reward at step $t$ in the policy-gradient slides (same as $R_{t+1}$ above) | policy gradient |
+| $r_t(\theta)$ | probability ratio $\pi_\theta(a_t \mid s_t)/\pi_{\theta_{\text{old}}}(a_t \mid s_t)$ | REINFORCE, TRPO, PPO |
+| $b(s)$, $A_t$, $A^\pi(s, a)$ | baseline; advantage estimate; advantage $q_\pi - v_\pi$ | REINFORCE onward |
+| $V_\phi$, $\delta_t$ | critic network; temporal-difference error | actor-critic |
+| $q$, $o_i$, $r_i$, $A_i$ | prompt, $i$-th output of a group, its reward, its advantage | GRPO |
+| $\pi_{\text{ref}}$, $\beta$ | reference (pretrained or SFT) policy; KL weight | PPO, GRPO |
+
+Two warnings. First, $R$ is a *cost* in the HJB part and a *reward*
+elsewhere; this sign flip is the reason HJB has a minimum and Bellman a
+maximum (@sec-hjb-vs-bellman). Second, the slides write $r_t$ both for the
+reward at step $t$ and, with an argument, for the ratio $r_t(\theta)$; in this
+chapter the ratio always carries its argument $(\theta)$.
+
+## Recap: the Hamilton--Jacobi--Bellman equation {#sec-hjb}
+
+The lecture opened by revisiting the end of the previous one, slides 27 to 31
+of the deck: the HJB equation, its stochastic version, and a comparison of
+PMP with HJB.
+
+### The principle of optimality
+
+Consider a deterministic system $\dot x(\tau) = f(\tau, x(\tau), u(\tau))$
+started at state $x$ at time $t$, and the cost functional
+
+$$
+J(u) = \Phi(x(T)) + \int_t^T R(\tau, x(\tau), u(\tau)) \, d\tau ,
+$$ {#eq-cost}
+
+the sum of a *terminal cost* $\Phi$ and a *running cost* $R$ accumulated
+along the way. The **value function** is the smallest achievable cost from
+$(t, x)$,
+
+$$
+V(t, x) = \min_u J(u), \qquad V(T, x) = \Phi(x).
+$$ {#eq-value-def}
+
+The core idea of HJB, on slide 27, is Bellman's *principle of optimality*:
+if a trajectory is optimal from $x(t)$ and passes through $x_m = x(t_m)$, then
+its tail from $(t_m, x_m)$ must itself be the optimal trajectory from
+$(t_m, x_m)$. If it were not, we could replace the tail by a cheaper one and
+lower the total cost, which contradicts optimality from $x(t)$. In the
+lecture's words, once you have the optimal trajectory for the later time, it
+remains the optimal trajectory on that time interval when you start the
+optimisation from an earlier time (@fig-optimality).
+
+Splitting the integral in @eq-cost at $t + dt$ and applying the principle to
+the second piece gives a recursion of $V$ in terms of itself,
+
+$$
+V(t, x) = \min_u \left\{ \int_t^{t+dt} R \, d\tau + V\big(t + dt, x(t + dt)\big) \right\}.
+$$ {#eq-dp}
+
+The right-hand side contains $V$ again, now one small step later; only the
+control on $[t, t + dt]$ is still free, because the control after $t + dt$
+has already been optimised inside $V(t + dt, \cdot)$.
+
+![The principle of optimality behind @eq-dp. The solid segment is an optimal
+trajectory from $(t, x)$ to an intermediate state $x_m = x(t_m)$; its dashed
+tail is the optimal trajectory of the problem restarted at $(t_m, x_m)$, whose
+remaining cost is $V(t_m, x_m)$.](figures/lec22/gseonglee-hjb-optimal-trajectory.png){#fig-optimality width=75%}
+
+The same recursion, in discrete time, is *dynamic programming*. The lecture
+illustrated how widespread it is with channel coding: decoding a
+convolutional code means finding the cheapest path through a trellis of
+encoder states, and the standard decoder, the Viterbi algorithm
+[@coqls1229-viterbi1967], is a recursion of the same kind as @eq-dp, with
+sums instead of integrals. (Andrew Viterbi later co-founded Qualcomm, which
+is the lecture's point that dynamic programming sits inside every mobile
+phone.) @fig-trellis works one such recursion with numbers.
+
+![Dynamic programming on a trellis: the discrete version of @eq-dp.
+Each node shows its cost-to-go $V_k(x) = \min_y \{ c_k(x, y) + V_{k+1}(y) \}$,
+computed backwards from the terminal costs $\Phi = (4, 0, 6)$ at $k = 4$; edge
+costs are integers from 1 to 9 (only those on the optimal path are printed).
+The optimal path from $x = 0$ (red) has cost $2 + 2 + 1 + 2 + 0 = 7 = V_0(0)$, and
+every tail of it is optimal from its own starting node, which is the principle
+of optimality.](figures/lec22/coqls1229-trellis.png){#fig-trellis width=85%}
+
+In @fig-trellis the recursion needs $4 \times 3 \times 3 = 36$ additions, while
+enumerating all $3^4 = 81$ paths from $x = 0$ needs $81 \times 4$; both give
+the minimum cost 7 (we checked this by enumerating the 81 paths). One backward
+step, at $k = 3$ and $x = 0$, reads
+$V_3(0) = \min\{6 + 4,\ 2 + 0,\ 7 + 6\} = 2$, so from there the path goes to
+$y = 1$. The saving grows exponentially with the horizon, which is the reason
+dynamic programming is used at all.
+
+### Deriving the HJB equation
+
+The slides derive the differential form of @eq-dp in three steps (slide 28).
+We carry them out with the error terms visible. Assume that $V$ is
+continuously differentiable in $(t, x)$, that $R$ and $f$ are continuous, and
+that the control is continuous from the right at $t$, so that on
+$[t, t + dt]$ it may be replaced by its value $u = u(t)$ at the cost of an
+$o(dt)$ error.
+
+1. *Small step.* For $dt \to 0$,
+   $\int_t^{t+dt} R \, d\tau = R(t, x, u) \, dt + o(dt)$ and
+   $x(t + dt) = x + f(t, x, u) \, dt + o(dt)$.
+2. *Taylor expansion* of $V$ around $(t, x)$:
+   $$
+   V(t + dt, x + f dt) = V(t, x) + \frac{\partial V}{\partial t} dt + \nabla_x V \cdot f(t, x, u) \, dt + o(dt).
+   $$
+3. *Substitute* into @eq-dp. The term $V(t, x)$ does not depend on $u$, so it
+   can be taken out of the minimum, where it cancels with the left-hand side:
+   $$
+   0 = \min_u \left\{ R(t, x, u) \, dt + \frac{\partial V}{\partial t} dt + \nabla_x V \cdot f(t, x, u) \, dt \right\} + o(dt).
+   $$
+   Dividing by $dt$ and letting $dt \to 0$ gives the **HJB equation**
+
+$$
+\frac{\partial V}{\partial t}(t, x) + \min_u \big\{ R(t, x, u) + \nabla_x V(t, x) \cdot f(t, x, u) \big\} = 0,
+\qquad V(T, x) = \Phi(x).
+$$ {#eq-hjb}
+
+It is a first-order PDE solved *backwards* from the terminal condition, and
+its solution is the value function. When $V$ is not differentiable (which
+happens, for instance, where two optimal paths meet), @eq-hjb has to be read
+in the weaker viscosity sense; the lecture did not go into this.
+
+### The optimal control is the value gradient
+
+Slide 29 specialises to *additive* dynamics and *quadratic* control cost,
+$f(t, x, u) = f_0(t, x) + u$ and $R(t, x, u) = R_0(t, x) + \frac{1}{2}\|u\|^2$,
+the form that appears in the SOC view of diffusion alignment. Inside the
+minimum of @eq-hjb only two terms depend on $u$:
+
+$$
+\min_u \left\{ \tfrac{1}{2}\|u\|^2 + \nabla_x V \cdot u \right\} + R_0 + \nabla_x V \cdot f_0 .
+$$
+
+The bracket is a strictly convex quadratic in $u$; setting its gradient
+$u + \nabla_x V$ to zero gives the unique minimiser
+
+$$
+u^*(t, x) = - \nabla_x V(t, x).
+$$ {#eq-ch23-ustar}
+
+Substituting back, $\frac{1}{2}\|u^*\|^2 + \nabla_x V \cdot u^* = -\frac{1}{2}\|\nabla_x V\|^2$,
+so the HJB equation becomes the explicit PDE
+$\partial_t V + R_0 + \nabla_x V \cdot f_0 - \frac{1}{2}\|\nabla_x V\|^2 = 0$.
+Finding the optimal control is therefore easy *once $V$ is known*; finding $V$
+means solving this nonlinear PDE, which is the hard part. @sec-beyond-lqr
+works a one-dimensional example, not from the slides, in which $V$ is known
+in closed form and can be compared with the backward recursion @eq-dp.
+
+### The stochastic case
+
+For a stochastic system $dx = f(t, x, u) \, dt + \sigma(t, x) \, dW$ the value
+function is an expected cost,
+$V(t, x) = \inf_u \mathbb{E}\big[\Phi(x(T)) + \int_t^T R \, d\tau\big]$
+(slide 30). Steps 1--3 go through with one change: the Taylor expansion of
+step 2 is replaced by Ito's lemma,
+
+$$
+dV = \Big( \partial_t V + \nabla_x V \cdot f + \tfrac{1}{2} \operatorname{Tr}\big(\sigma \sigma^\top D_x^2 V\big) \Big) dt + (\nabla_x V)^\top \sigma \, dW ,
+$$
+
+where $D_x^2 V$ is the Hessian. The second-order term survives because
+$dW \, dW^\top = I \, dt$ is of order $dt$ and not $dt^2$. Taking the
+conditional expectation removes the martingale term $(\nabla_x V)^\top \sigma \, dW$,
+and the same cancellation as before gives
+
+$$
+- \frac{\partial V}{\partial t} = \min_{u \in \mathcal{U}} \Big\{ R(t, x, u) + \nabla_x V \cdot f(t, x, u) + \tfrac{1}{2} \operatorname{Tr}\big(\sigma \sigma^\top D_x^2 V\big) \Big\}.
+$$ {#eq-hjb-stoch}
+
+Because $\sigma$ does not depend on $u$, the trace term leaves the minimisation
+unchanged and the optimal control is still $u^* = -\nabla_x V$. What becomes
+harder is $V$ itself: it is now an average over an ensemble of random
+trajectories, so computing $\nabla_x V$ requires an extra integration over all
+of them rather than following one path. This is the computational burden the
+rest of the course tries to avoid or approximate.
+
+### PMP versus HJB
+
+Slide 31 summarises the two routes to an optimal control.
+
+| | Pontryagin's principle (PMP) | HJB equation |
+|---|---|---|
+| Theoretical ground | calculus of variations | dynamic programming |
+| Status of the condition | necessary: an optimal control satisfies it | necessary and sufficient (for a smooth solution $V$) |
+| Extra object | Hamiltonian $H$, adjoint state $p(t)$ | value function $V(t, x)$ |
+| What it gives | ODEs along one trajectory | a PDE over the whole state space |
+
+In PMP the Hamiltonian is $H(x, u, p) = g(x, u) + p^\top f(x, u)$, with $g$ the
+running cost; the state and the adjoint evolve as $\dot x = \nabla_p H$ and
+$\dot p = -\nabla_x H$, like position and momentum under a classical
+Hamiltonian, which is why the lecture compared $H$ to the total energy. When
+the HJB value function is smooth the two routes meet: the adjoint is the value
+gradient along the optimal trajectory, $p(t) = \nabla_x V(t, x(t))$, with the
+terminal condition $p(T) = \nabla \Phi(x(T))$ matching $V(T, \cdot) = \Phi$. The
+optimal control $u^* = -\nabla_x V$ of @eq-ch23-ustar is then $-p(t)$, so PMP
+tracks along one trajectory the same value gradient that HJB computes
+everywhere. PMP
+only needs one trajectory but gives no guarantee of global optimality; HJB
+gives the global answer at the price of solving for $V$ everywhere. The rest
+of this lecture is about doing the HJB side in discrete time, where $V$ can be
+learned from samples.
+
+## Markov decision processes {#sec-mdp}
+
+This section covers slides 33 to 35. So far time was continuous and the dynamics were an ODE or SDE. Diffusion
+models also have a discrete, Markov-chain formulation (DDPM), and the
+corresponding control problem is the **Markov decision process**, the
+standard setting of RL.
+
+An *agent* interacts with an *environment* at discrete steps
+$t = 0, 1, 2, \ldots$. At step $t$ it observes a state $S_t \in \mathcal{S}$,
+chooses an action $A_t \in \mathcal{A}(S_t)$, and the environment answers with
+a reward $R_{t+1} \in \mathcal{R} \subset \mathbb{R}$ and a next state
+$S_{t+1}$ (slide 33). The lecture's example is a robot: the action is a
+movement or a grasp, the next state is where the robot ends up, and the
+reward says whether the grasp succeeded. Note the indexing: the reward caused
+by $A_t$ is called $R_{t+1}$, because it arrives together with $S_{t+1}$.
+
+::: {#def-mdp}
+## Markov decision process
+The dynamics of a finite MDP are given by the joint probability of the next
+state and reward,
+$$
+p(s', r \mid s, a) = \Pr\{ R_{t+1} = r, S_{t+1} = s' \mid S_t = s, A_t = a \}.
+$$
+The *Markov property* is the assumption that this is all the history matters:
+$$
+\Pr\{ R_{t+1} = r, S_{t+1} = s' \mid S_0, A_0, R_1, \ldots, S_{t-1}, A_{t-1}, R_t, S_t, A_t \}
+= p(s', r \mid s, a)
+$$
+whenever $S_t = s$ and $A_t = a$, and $p$ does not depend on $t$.
 :::
+
+The reward of a whole run depends on the entire sequence of states and
+actions, but under the Markov property each step depends only on the previous
+state and action. Two derived quantities are obtained by marginalising
+$p(s', r \mid s, a)$ (slide 34). Summing out the next state and averaging the
+reward gives the **expected reward** of a state--action pair,
+
+$$
+r(s, a) = \mathbb{E}[R_{t+1} \mid S_t = s, A_t = a] = \sum_{r \in \mathcal{R}} r \sum_{s' \in \mathcal{S}} p(s', r \mid s, a),
+$$ {#eq-rsa}
+
+and summing out the reward gives the **state-transition probability**
+
+$$
+p(s' \mid s, a) = \Pr\{ S_{t+1} = s' \mid S_t = s, A_t = a \} = \sum_{r \in \mathcal{R}} p(s', r \mid s, a).
+$$ {#eq-pss}
+
+The agent's behaviour is a **policy** $\pi_t(a \mid s)$, the probability of
+choosing $A_t = a$ when $S_t = s$ (slide 35). A *deterministic* policy is the
+special case that puts probability one on a single action $\pi_t(s)$. RL
+methods specify how the agent changes its policy from experience, with the
+goal of collecting as much reward as possible in the long run. The stationary
+policies $\pi(a \mid s)$ used below do not depend on $t$.
+
+## Returns, value functions and the Bellman equations {#sec-returns-values}
+
+Slides 36 to 38 define what the agent optimises and derive the recursions
+that the value functions satisfy.
+
+### Returns and value functions
+
+"Reward in the long run" is made precise by the **discounted return**
+
+$$
+G_t = R_{t+1} + \gamma R_{t+2} + \gamma^2 R_{t+3} + \cdots = \sum_{k=0}^{\infty} \gamma^k R_{t+k+1},
+$$ {#eq-return}
+
+with a discount factor $0 \le \gamma < 1$ that attenuates rewards in the
+distant future. If the rewards are bounded, $|R| \le R_{\max}$, the series
+converges absolutely and $|G_t| \le R_{\max}/(1 - \gamma)$; this is what makes
+all expectations below finite. The single most useful fact about the return is
+that it is recursive: pulling out the first term and re-indexing $k \to k + 1$,
+
+$$
+G_t = R_{t+1} + \gamma \sum_{k=0}^{\infty} \gamma^k R_{t+k+2} = R_{t+1} + \gamma G_{t+1}.
+$$ {#eq-return-rec}
+
+The **state-value** and **action-value** functions of a policy $\pi$ are the
+expected returns from a state, or from a state and a first action:
+
+$$
+v_\pi(s) = \mathbb{E}_\pi[G_t \mid S_t = s], \qquad
+q_\pi(s, a) = \mathbb{E}_\pi[G_t \mid S_t = s, A_t = a].
+$$ {#eq-vq}
+
+Here $\mathbb{E}_\pi$ means that all actions after the conditioning are drawn
+from $\pi$ and all transitions from $p$. Averaging over the first action
+connects the two: $v_\pi(s) = \sum_a \pi(a \mid s) \, q_\pi(s, a)$. Their
+difference is the **advantage** $A^\pi(s, a) = q_\pi(s, a) - v_\pi(s)$, which
+measures how much better action $a$ is than the policy's typical action in
+state $s$; it is the central quantity of REINFORCE and its successors
+(@sec-reinforce).
+
+### The Bellman equation
+
+::: {#prp-bellman}
+## Bellman equation for the state-value function
+For every state $s$,
+$$
+v_\pi(s) = \sum_a \pi(a \mid s) \sum_{s', r} p(s', r \mid s, a) \big[ r + \gamma v_\pi(s') \big].
+$$
+:::
+
+::: {.proof}
+We follow the four lines of slide 37 and justify each.
+
+1. By @eq-return-rec,
+   $v_\pi(s) = \mathbb{E}_\pi[R_{t+1} + \gamma G_{t+1} \mid S_t = s]$.
+2. *Law of total expectation* over the first action and its outcome: the
+   triple $(A_t, S_{t+1}, R_{t+1})$ has probability
+   $\pi(a \mid s) \, p(s', r \mid s, a)$ given $S_t = s$, so
+   $$
+   v_\pi(s) = \sum_a \pi(a \mid s) \sum_{s', r} p(s', r \mid s, a)
+   \Big[ r + \gamma \, \mathbb{E}_\pi\big[ G_{t+1} \mid S_t = s, A_t = a, S_{t+1} = s', R_{t+1} = r \big] \Big].
+   $$
+3. *Markov property*: $G_{t+1}$ is built from rewards after $t + 1$, whose
+   law given the past depends only on $S_{t+1}$ (the policy is Markov and so
+   are the dynamics). Hence the inner expectation equals
+   $\mathbb{E}_\pi[G_{t+1} \mid S_{t+1} = s']$.
+4. *Stationarity*: $\pi$ and $p$ do not depend on time, so
+   $\mathbb{E}_\pi[G_{t+1} \mid S_{t+1} = s'] = v_\pi(s')$, which is the
+   claim. Without discounting or bounded rewards the expectations in step 2
+   might not exist; this is where $\gamma < 1$ is used.
+:::
+
+The equation is a *recursion*: $v_\pi$ appears on both sides, once at the
+current state and once, discounted, at the next. It is the discrete analogue
+of @eq-dp, where the immediate reward plays the role of the integral over
+$[t, t + dt]$ and the next-state value plays the role of $V(t + dt, \cdot)$.
+For a finite MDP it is a linear system. Writing
+$r_\pi(s) = \sum_a \pi(a \mid s) r(s, a)$ and
+$P_\pi(s, s') = \sum_a \pi(a \mid s) p(s' \mid s, a)$ and using
+@eq-rsa and @eq-pss to split the bracket,
+
+$$
+v_\pi = r_\pi + \gamma P_\pi v_\pi \quad \Longleftrightarrow \quad v_\pi = (I - \gamma P_\pi)^{-1} r_\pi .
+$$ {#eq-bellman-matrix}
+
+The inverse exists because $P_\pi$ is a stochastic matrix, so every
+eigenvalue of $\gamma P_\pi$ has modulus at most $\gamma < 1$.
+
+The same steps applied to $q_\pi$, with the first action fixed, give the
+action-value recursion
+$q_\pi(s, a) = \sum_{s', r} p(s', r \mid s, a) [ r + \gamma \sum_{a'} \pi(a' \mid s') q_\pi(s', a') ]$,
+which the lecture wrote down next.
+
+::: {#exm-mdp}
+## A two-state MDP
+A delivery robot is either *far* from or *near* a customer. In each state it
+can *wait* or *go*. Waiting far away gives $r = 0$ and keeps it far; going
+costs $r = -1$ and brings it near with probability 0.8 (otherwise it stays
+far). Waiting near the customer earns $r = +1$ per step; going completes the
+delivery for $r = +6$ and sends it far away again. All rewards here are
+deterministic given $(s, a)$, so $r(s, a)$ is just the table
+$r(\text{far}, \cdot) = (0, -1)$, $r(\text{near}, \cdot) = (1, 6)$, and
+$\gamma = 0.9$; panel (a) of @fig-mdp draws the MDP.
+
+For the uniform policy $\pi(\text{wait} \mid s) = \pi(\text{go} \mid s) = 1/2$,
+$$
+r_\pi = \begin{pmatrix} -0.5 \\ 3.5 \end{pmatrix}, \qquad
+P_\pi = \begin{pmatrix} 0.6 & 0.4 \\ 0.5 & 0.5 \end{pmatrix},
+$$
+where for instance $P_\pi(\text{far}, \text{far}) = 0.5 \cdot 1 + 0.5 \cdot 0.2$.
+The system @eq-bellman-matrix is
+$0.46 \, v_1 - 0.36 \, v_2 = -0.5$ and $-0.45 \, v_1 + 0.55 \, v_2 = 3.5$, with
+determinant $0.091$, so
+$v_\pi(\text{far}) = 0.985 / 0.091 = 10.824$ and
+$v_\pi(\text{near}) = 1.385 / 0.091 = 15.220$.
+:::
+
+### Bellman optimality
+
+The optimal value functions are $v_*(s) = \max_\pi v_\pi(s)$ and
+$q_*(s, a) = \max_\pi q_\pi(s, a)$. A policy that is greedy with respect to
+$q_*$ attains both, and $v_*(s) = \max_{a \in \mathcal{A}(s)} q_*(s, a)$.
+Slide 38 derives the recursion for $v_*$ by the same steps as
+@prp-bellman, with the average over the first action replaced by a maximum:
+
+$$
+\begin{aligned}
+v_*(s) &= \max_a \mathbb{E}_{\pi_*}[G_t \mid S_t = s, A_t = a]
+        = \max_a \mathbb{E}_{\pi_*}[R_{t+1} + \gamma G_{t+1} \mid S_t = s, A_t = a] \\
+       &= \max_a \mathbb{E}[R_{t+1} + \gamma v_*(S_{t+1}) \mid S_t = s, A_t = a]
+        = \max_{a \in \mathcal{A}(s)} \sum_{s', r} p(s', r \mid s, a) \big[ r + \gamma v_*(s') \big] \\
+       &= \max_a \Big[ r(s, a) + \gamma \sum_{s'} p(s' \mid s, a) \, v_*(s') \Big].
+\end{aligned}
+$$ {#eq-bellman-opt}
+
+The last line, which the lecture used for the comparison with HJB, follows
+from the one before by splitting the bracket:
+$\sum_{s', r} p(s', r \mid s, a) \, r = r(s, a)$ by @eq-rsa, and
+$\sum_{s', r} p(s', r \mid s, a) \, v_*(s') = \sum_{s'} p(s' \mid s, a) \, v_*(s')$
+by @eq-pss. Substituting $v_*(s') = \max_{a'} q_*(s', a')$ gives the
+recursion for $q_*$,
+
+$$
+q_*(s, a) = \mathbb{E}\Big[ R_{t+1} + \gamma \max_{a'} q_*(S_{t+1}, a') \;\Big|\; S_t = s, A_t = a \Big]
+= \sum_{s', r} p(s', r \mid s, a) \Big[ r + \gamma \max_{a'} q_*(s', a') \Big].
+$$ {#eq-bellman-q}
+
+Unlike @eq-bellman-matrix these equations are nonlinear because of the
+maximum. The lecture worried, about Q-learning, that a fixed-point iteration
+need not converge. For the exact Bellman operator it does, and the reason is
+worth one line.
+
+::: {#prp-contraction}
+## The Bellman optimality operator is a contraction
+Let $(\mathcal{T} v)(s) = \max_a [ r(s, a) + \gamma \sum_{s'} p(s' \mid s, a) v(s') ]$
+on a finite MDP. Then
+$\max_s |(\mathcal{T} v)(s) - (\mathcal{T} w)(s)| \le \gamma \max_s |v(s) - w(s)|$.
+Consequently $v_*$ is the unique fixed point of $\mathcal{T}$, and *value
+iteration* $v_{k+1} = \mathcal{T} v_k$ converges to it from any start, with
+error at most $\gamma^k$ times the initial error.
+:::
+
+::: {.proof}
+For any two functions $f, g$ of $a$, $|\max_a f(a) - \max_a g(a)| \le \max_a |f(a) - g(a)|$
+(if the left maximum is larger, $\max f - \max g \le f(a^\star) - g(a^\star)$ at
+the maximiser $a^\star$ of $f$; symmetrically otherwise). Apply this with
+$f(a) = r(s, a) + \gamma \sum_{s'} p(s' \mid s, a) v(s')$ and the same
+expression $g$ for $w$:
+$$
+|(\mathcal{T} v)(s) - (\mathcal{T} w)(s)| \le \gamma \max_a \sum_{s'} p(s' \mid s, a) |v(s') - w(s')| \le \gamma \max_{s'} |v(s') - w(s')|,
+$$
+since $p(\cdot \mid s, a)$ sums to one. The rest is the Banach fixed-point
+theorem on the complete space $\mathbb{R}^{|\mathcal{S}|}$ with the max-norm.
+:::
+
+Continuing @exm-mdp, value iteration from $v_0 = 0$ gives
+$v_1 = (0, 6)$, $v_2 = (3.32, 6.4)$, $v_3 = (4.2056, 8.988)$. What
+@prp-contraction guarantees is an *upper bound*,
+$\|v_k - v_*\|_\infty \le \gamma^k \|v_0 - v_*\|_\infty = 23.37 \cdot 0.9^k$;
+it does not say that each iteration multiplies the error by exactly
+$\gamma$. Panel (b) of @fig-mdp compares the two. The observed error stays
+below the bound (19.30 against 21.03 at $k = 1$, 0.104 against 0.120 at
+$k = 50$). Its ratio from one iteration to the next is 0.83, 0.88 and 0.89
+in the first three iterations, and only from about $k = 10$ on does it
+settle at $0.90$ in this example. The reason lies in this example rather
+than in the theorem. Once the greedy policy of $v_k$ is $\pi_*$, the error
+$e_k = v_k - v_*$ evolves linearly, $e_{k+1} = \gamma P_{\pi_*} e_k$. Here
+$P_{\pi_*}$ has eigenvalues $1$ and $-0.8$, so the component of $e_k$ along
+the constant vector shrinks by the factor $\gamma$ per step and the other by
+$0.72$ in absolute value, so the slower first component soon dominates. An MDP whose errors had no component
+of the first kind would converge faster than $\gamma^k$. The limit is
+$v_* = (19.302, 23.372)$, with
+$q_*(\text{far}, \cdot) = (17.372, 19.302)$ and
+$q_*(\text{near}, \cdot) = (22.035, 23.372)$, so the optimal policy is *go* in
+both states. It can be checked by hand: for "always go",
+$v(\text{near}) = 6 + 0.9 \, v(\text{far})$ and
+$v(\text{far}) = -1 + 0.9 (0.8 \, v(\text{near}) + 0.2 \, v(\text{far}))$,
+so $v(\text{far}) = 3.32 / 0.172 = 19.302$; and waiting is worse in both
+states, $0 + 0.9 \cdot 19.302 = 17.372 \le 19.302$ and
+$1 + 0.9 \cdot 23.372 = 22.035 \le 23.372$.
+
+![The two-state MDP of @exm-mdp. (a) Transitions and rewards; *go* from
+*far* succeeds with probability 0.8. (b) The observed value-iteration error
+$\|v_k - v_*\|_\infty$ from $v_0 = 0$, divided by the upper bound
+$\gamma^k \|v_0 - v_*\|_\infty$ of @prp-contraction. The quotient stays below
+1 (dashed), so the bound holds; it falls during the first iterations and then
+levels off at about 0.87, where the error shrinks by a factor close to
+$\gamma$ per iteration. (c) Tabular
+Q-learning (@eq-qupdate) with uniformly random actions and step size
+$\alpha = n(s, a)^{-0.7}$ reaches the same $q_*$ from samples only, without
+knowing $p$; the curve is the mean over 10 random
+seeds.](figures/lec22/coqls1229-mdp.png){#fig-mdp width=100%}
+
+## HJB versus Bellman {#sec-hjb-vs-bellman}
+
+The lecture's take-home message, on slide 39, is the parallel between the two
+recursions.
+Writing the HJB recursion with a small step $h$ and running cost $L$,
+
+$$
+\begin{aligned}
+V(t, x) &= \inf_{u(\cdot)} \left\{ \int_t^{t+h} L(x(s), u(s)) \, ds + V\big(t + h, x(t + h)\big) \right\} \\
+        &= \inf_u \big\{ h L(x, u) + V(t + h, x(t + h)) \big\} + o(h),
+\end{aligned}
+$$
+
+and the Bellman optimality equation in the form of the last line of @eq-bellman-opt,
+
+$$
+V(s) = \max_a \Big[ r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) V(s') \Big],
+$$
+
+the terms match one for one.
+
+| HJB (continuous time) | Bellman (MDP) |
+|---|---|
+| one infinitesimal step of length $h$ | one transition $t \to t + 1$ |
+| running cost $h L(x, u)$ | immediate reward $r(s, a)$ |
+| value at the next time, $V(t + h, x(t + h))$ | discounted average $\gamma \sum_{s'} P(s' \mid s, a) V(s')$ |
+| $\inf$ over controls (V is a *cost*) | $\max$ over actions (V is a *reward*) |
+| optimal control $u^* = -\nabla_x V$ | greedy action $\arg\max_a q_*(s, a)$ |
+
+Three remarks make the correspondence precise. First, the lecture stressed
+that in HJB the letter $V$ is really a cost-to-go, so minimising cost there is
+the same as maximising reward $r = -L$ here; this is the only reason one
+equation has $\inf$ and the other $\max$. Second, the sum over $s'$ is a
+*marginalisation over the next state*. In the deterministic HJB the next state
+$x + f h$ is known and no sum is needed; in the stochastic HJB @eq-hjb-stoch an
+expectation over the next state reappears, and its second-order part is the
+trace term. Third, the discount $\gamma$ has no counterpart in the
+finite-horizon HJB above; a continuous-time discount rate $\rho$ would enter
+as a factor $e^{-\rho h} \approx 1 - \rho h$ on $V(t + h, \cdot)$, so that
+$\gamma$ corresponds to $e^{-\rho h}$ for one step of length $h$.
+
+In both settings the optimal decision is easy once the value is known
+(@eq-ch23-ustar on one side, a greedy action on the other), and the real problem is
+to find the value. Continuous-time control solves a PDE for it; RL *learns*
+it, or avoids it, from samples. That is the subject of the remaining
+sections.
+
+## Value-based RL: Q-learning and DQN {#sec-qlearning}
+
+Slides 40 to 42 turn the Bellman optimality equation into learning
+algorithms that need only samples from the environment.
+
+### Q-learning as a sampled fixed-point iteration
+
+Slide 40 writes @eq-bellman-q as a fixed-point equation
+$Q^\star = \mathcal{T} Q^\star$ for the operator
+
+$$
+(\mathcal{T} Q)(s, a) = \mathbb{E}\Big[ r + \gamma \max_{a'} Q(s', a') \Big]
+= r(s, a) + \gamma \sum_{s'} p(s' \mid s, a) \max_{a' \in \mathcal{A}} Q(s', a').
+$$ {#eq-bellman-operator}
+
+Evaluating $\mathcal{T}$ needs the transition probabilities, that is, an
+integration over all next states, which in a real problem we neither know
+nor can afford. Q-learning instead uses **one sample**: having taken action
+$a$ in state $s$ and observed $(r, s')$, it forms the *sample Bellman backup*
+
+$$
+(\widehat{\mathcal{T}} Q)(s, a) := r + \gamma \max_{a'} Q(s', a').
+$$ {#eq-sample-backup}
+
+For a *fixed* $Q$ this is an unbiased estimate of the exact backup,
+$\mathbb{E}[\widehat{\mathcal{T}} Q \mid s, a] = \mathcal{T} Q$, because
+$(r, s') \sim p(\cdot, \cdot \mid s, a)$ and the expectation of the right-hand
+side of @eq-sample-backup is exactly @eq-bellman-operator. (The maximum is
+taken over a fixed table and causes no bias here; it does cause an upward
+bias when the same noisy estimates are used both to choose and to evaluate
+$a'$, the problem addressed by double Q-learning
+[@coqls1229-vanhasselt2016double].) This is "model-free": only samples of
+the environment are needed.
+
+How should one learn from an unbiased but noisy target? Treat
+$y = \widehat{\mathcal{T}} Q(s, a)$ as a constant and take a gradient step on
+the squared error $\frac{1}{2}(y - Q(s, a))^2$ with respect to the table entry
+$Q(s, a)$. The gradient is $-(y - Q(s, a))$, so a step of size $\alpha_k$
+gives the **stochastic approximation update** of slide 41,
+
+$$
+Q_{k+1}(s, a) = Q_k(s, a) + \alpha_k \Big[ \underbrace{\big(r + \gamma \max_{a'} Q_k(s', a')\big)}_{\text{sample backup}} - Q_k(s, a) \Big],
+$$ {#eq-qupdate}
+
+or equivalently $Q_{k+1} = (1 - \alpha_k) Q_k + \alpha_k y$: a running average
+of the targets. With $\alpha_k = 1/k$ and a fixed target this would be the
+plain sample mean of the backups, so @eq-qupdate is a sample-mean estimate of
+$\mathcal{T} Q$ that is updated while $Q$ itself moves. When the iteration
+settles, the expected correction is zero, i.e. $Q = \mathcal{T} Q$, which
+is @eq-bellman-q. The classical convergence guarantee needs every pair $(s, a)$
+to be updated infinitely often and step sizes with
+$\sum_k \alpha_k = \infty$ and $\sum_k \alpha_k^2 < \infty$; the choice
+$\alpha = n(s, a)^{-0.7}$ in panel (c) of @fig-mdp satisfies both. The policy is
+read off greedily,
+
+$$
+\pi(s) = \arg\max_{a \in \mathcal{A}} \hat Q(s, a).
+$$ {#eq-greedy}
+
+Because the target in @eq-qupdate uses the maximum over $a'$ rather than the
+action actually taken next, Q-learning learns $q_*$ even when the data come
+from a different, exploratory policy; panel (c) of @fig-mdp uses uniformly random
+actions and still converges to the $q_*$ of @exm-mdp. The first two updates
+of that run show the mechanics: from $Q = 0$, the agent goes from *far*,
+receives $r = -1$ and lands *near*, so with $\alpha = 1$ the target is
+$-1 + 0.9 \cdot 0 = -1$ and $Q(\text{far}, \text{go}) = -1$; then it goes from
+*near*, receives $+6$ and lands *far*, with target
+$6 + 0.9 \max(0, -1) = 6$, so $Q(\text{near}, \text{go}) = 6$. After 50000
+steps the largest error is about 0.1.
+
+The lecture pointed out two weaknesses that motivated the next step: the
+target is only a one-step approximation, and for large state spaces a table
+is impossible, while the convergence of the sampled iteration is not obvious
+once the table is replaced by a function approximator.
+
+### DQN: a neural Q-function with a frozen target
+
+The deep Q-network [@coqls1229-mnih2013atari; @coqls1229-mnih2015dqn], from
+DeepMind, learned to play Atari games from pixels and opened the deep-RL era.
+It replaces the table by a network $Q(s, a; \theta)$ and turns @eq-qupdate
+into regression (slide 42):
+
+$$
+\mathcal{L}(\theta) = \mathbb{E}_{(s_t, a_t, r_t, s_{t+1}) \sim \mathcal{D}}
+\Big[ \Big( \underbrace{r_t + \gamma \max_{a'} Q(s_{t+1}, a'; \theta^-)}_{\text{target value}} - \underbrace{Q(s_t, a_t; \theta)}_{\text{action value}} \Big)^2 \Big].
+$$ {#eq-dqn}
+
+Three ingredients distinguish it from naive regression.
+
+*Stop-gradient on the target.* If the target were computed with the same
+$\theta$ and differentiated, both terms of @eq-dqn would move with every
+step, and the network could lower the loss by changing the target rather
+than by fitting it. DQN treats the target as a constant: the gradient is
+$\nabla_\theta \mathcal{L} = -2 \, \mathbb{E}[(y_t - Q(s_t, a_t; \theta)) \nabla_\theta Q(s_t, a_t; \theta)]$
+with $y_t$ held fixed, which is the regression view
+of @eq-qupdate. (The lecture noted that the same stop-gradient trick reappears
+in the drifting models discussed earlier in the course.)
+
+*A target network.* The target uses a separate copy $\theta^-$ that is
+cloned from the online network only periodically and kept fixed in between,
+so that the regression target changes slowly; in the description of
+@coqls1229-vanhasselt2016double, the parameters are copied every $\tau$ steps.
+The lecture compared this to an EMA-style update; the exponential moving
+average version, $\theta^- \leftarrow \tau \theta + (1 - \tau) \theta^-$ with
+$\tau \ll 1$, is the soft update introduced later for continuous control
+[@coqls1229-lillicrap2015ddpg]. Both serve the same purpose: they prevent
+the network from chasing its own moving predictions, the instability the
+lecture called collapse.
+
+*Replay memory.* Transitions are stored in a buffer $\mathcal{D}$ and sampled
+at random, which breaks the strong correlation between consecutive
+transitions of one episode and lets each transition be reused many times.
+
+The action is then chosen greedily from the learned network, as
+in @eq-greedy.
+
+## Policy-based RL: the policy gradient {#sec-pg}
+
+This section covers slides 43 and 44. Q-learning and DQN learn a value
+function and act on it. For language models
+and, as later lectures show, for diffusion models, the trend is instead to
+train the policy *directly*: the generative model *is* the policy, and we
+want to change its parameters so that its samples get higher reward, without
+training a separate Q-network. This has developed very quickly since RL from
+human feedback became the standard way to align language models.
+
+### The objective and the log-derivative trick
+
+Let $\tau = (s_0, a_0, s_1, a_1, \ldots, s_T)$ be a trajectory generated by a
+parameterised policy $\pi_\theta$ from a fixed initial distribution
+$p(s_0)$, with return
+$R(\tau) = \sum_{t=0}^{T-1} \gamma^t r_t$ (here $r_t$ is the reward received
+after $a_t$, the $R_{t+1}$ of @sec-mdp). Two settings are covered by this one
+formula, and we keep them apart below:
+
+* a *finite horizon* $T$, where $\gamma \le 1$ is allowed; text generation
+  is the typical case, with $\gamma = 1$ and $T$ the length of the output;
+* an *infinite horizon* $T = \infty$ with $\gamma < 1$, the discounted MDP
+  of @sec-returns-values.
+
+The objective is the expected return
+
+$$
+J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}[R(\tau)] = \int p_\theta(\tau) R(\tau) \, d\tau .
+$$ {#eq-J}
+
+We need $\nabla_\theta J$, but $\theta$ sits in the *sampling distribution*,
+not in the integrand, and we usually cannot evaluate $p_\theta(\tau)$ or
+differentiate through the sampling step. The **log-derivative trick** fixes
+this. Since $\nabla_\theta \log p_\theta = \nabla_\theta p_\theta / p_\theta$,
+
+$$
+\nabla_\theta J(\theta) = \int \nabla_\theta p_\theta(\tau) R(\tau) \, d\tau
+= \int p_\theta(\tau) \nabla_\theta \log p_\theta(\tau) R(\tau) \, d\tau
+= \mathbb{E}_{\tau \sim \pi_\theta}\big[ \nabla_\theta \log p_\theta(\tau) R(\tau) \big].
+$$ {#eq-logderiv}
+
+Two assumptions are hidden in the first equality: differentiation and
+integration can be exchanged (true, for instance, when $R$ is bounded and
+$\nabla_\theta p_\theta$ is dominated by an integrable function), and
+$p_\theta(\tau) > 0$ wherever we divide by it. The result is an expectation
+under the current policy, so it can be estimated by sampling trajectories and
+averaging $\nabla_\theta \log p_\theta(\tau) R(\tau)$; the reward itself is
+never differentiated and may be a black box.
+
+### The dynamics drop out
+
+The trajectory probability factorises by the Markov property (slide 43):
+
+$$
+p_\theta(\tau) = p(s_0) \prod_{t} \pi_\theta(a_t \mid s_t) \, P(s_{t+1} \mid s_t, a_t).
+$$ {#eq-traj}
+
+Taking the logarithm turns the product into a sum, and only the policy terms
+depend on $\theta$:
+
+$$
+\nabla_\theta \log p_\theta(\tau) = \underbrace{\nabla_\theta \log p(s_0)}_{0} + \sum_t \nabla_\theta \log \pi_\theta(a_t \mid s_t) + \underbrace{\sum_t \nabla_\theta \log P(s_{t+1} \mid s_t, a_t)}_{0} .
+$$
+
+This is why slide 44 writes $p_\theta(\tau) \propto \prod_t \pi_\theta(a_t \mid s_t)$:
+the environment dynamics are constant in $\theta$, and the gradient needs no
+model of them. Substituting into @eq-logderiv,
+
+$$
+\nabla_\theta J(\theta) = \mathbb{E}\Big[ \sum_t \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, R(\tau) \Big].
+$$ {#eq-pg-traj}
+
+*What is $\log \pi_\theta$ for a language model?* The lecture emphasised this
+point. A language model's state is the prompt plus the tokens generated so
+far, $s_t = (q, o_{< t})$, its action is the next token $a_t = o_t$, and the
+transition just appends the token, so $P \equiv 1$. The network outputs
+logits $z \in \mathbb{R}^{|V|}$ and the token is sampled from the categorical
+distribution $\operatorname{softmax}(z)$; sampling is not differentiable. But
+$\log \pi_\theta(a \mid s) = z_a - \log \sum_b e^{z_b}$ (the log-softmax of the
+logits, a real number at most 0) *is* differentiable, with
+$\nabla_z \log \pi_\theta(a \mid s) = e_a - \operatorname{softmax}(z)$. The
+lecture loosely called this quantity the logit: the point is that the policy
+gradient only needs gradients of these log-probabilities, never gradients
+through the discrete sampler.
+
+### From the total return to the Q-function
+
+@eq-pg-traj weights every action by the return of the *whole* trajectory,
+including rewards collected before the action was taken. Those cannot be
+influenced by it, and removing them gives the second line of slide 44.
+
+::: {#prp-causality}
+## Past rewards do not contribute
+For $k < t$, $\mathbb{E}[\nabla_\theta \log \pi_\theta(a_t \mid s_t) \, r_k] = 0$.
+Hence, with $G_t = \sum_{k=t}^{T-1} \gamma^{k-t} r_k$ the return from step $t$,
+$$
+\begin{aligned}
+\nabla_\theta J(\theta)
+&= \mathbb{E}\Big[ \sum_t \nabla_\theta \log \pi_\theta(a_t \mid s_t) \sum_{k \ge t} \gamma^k r_k \Big]
+= \mathbb{E}\Big[ \sum_t \gamma^t \, G_t \, \nabla_\theta \log \pi_\theta(a_t \mid s_t) \Big] \\
+&= \mathbb{E}\Big[ \sum_t \gamma^t \, Q^\pi(s_t, a_t) \, \nabla_\theta \log \pi_\theta(a_t \mid s_t) \Big].
+\end{aligned}
+$$
+:::
+
+::: {.proof}
+Let $h_t = (s_0, a_0, \ldots, s_t)$ be the history up to $s_t$; for $k < t$
+the reward $r_k$ is a function of $h_t$. Conditioning on $h_t$,
+$$
+\mathbb{E}[\nabla_\theta \log \pi_\theta(a_t \mid s_t) \mid h_t]
+= \sum_a \pi_\theta(a \mid s_t) \frac{\nabla_\theta \pi_\theta(a \mid s_t)}{\pi_\theta(a \mid s_t)}
+= \nabla_\theta \sum_a \pi_\theta(a \mid s_t) = \nabla_\theta 1 = 0,
+$$
+so $\mathbb{E}[\nabla_\theta \log \pi_\theta(a_t \mid s_t) \, r_k] = \mathbb{E}[r_k \, \mathbb{E}[\nabla_\theta \log \pi_\theta(a_t \mid s_t) \mid h_t]] = 0$.
+This removes the terms $k < t$ from $R(\tau)$ in @eq-pg-traj, and
+$\sum_{k \ge t} \gamma^k r_k = \gamma^t G_t$. For the last equality, condition
+on $(s_t, a_t)$: by the Markov property and the tower rule,
+$\mathbb{E}[G_t \mid s_t, a_t] = Q^\pi(s_t, a_t)$. With a finite horizon the
+remaining number of steps matters, so $Q^\pi$ then depends on $t$ as well,
+unless, as for a text prefix, the state already determines $t$.
+:::
+
+The result keeps the factor $\gamma^t$ of the objective,
+
+$$
+\nabla_\theta J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\Big[ \sum_t \gamma^t \, Q^\pi(s_t, a_t) \, \nabla_\theta \log \pi_\theta(a_t \mid s_t) \Big],
+$$ {#eq-pg-theorem}
+
+and this is the form we use from now on. It can also be written as an
+expectation over single states, but the normalisation has to be stated.
+
+* *Infinite horizon, $\gamma < 1$.* Define the discounted state-visitation
+  distribution
+  $d_\gamma^\pi(s) = (1 - \gamma) \sum_{t=0}^{\infty} \gamma^t \Pr(s_t = s \mid \pi)$.
+  It sums to 1 because $\sum_t \gamma^t = 1/(1 - \gamma)$. For any bounded
+  $f$, $\mathbb{E}_\tau[\sum_t \gamma^t f(s_t, a_t)] = \frac{1}{1 - \gamma} \mathbb{E}_{s \sim d_\gamma^\pi, a \sim \pi}[f(s, a)]$,
+  so
+  $$
+  \nabla_\theta J(\theta) = \frac{1}{1 - \gamma} \, \mathbb{E}_{s \sim d_\gamma^\pi, \, a \sim \pi_\theta}\big[ Q^\pi(s, a) \, \nabla_\theta \log \pi_\theta(a \mid s) \big].
+  $$
+  This is the *policy gradient theorem* [@coqls1229-sutton2000pg].
+* *Finite horizon, $\gamma = 1$.* Then $\gamma^t = 1$ and @eq-pg-theorem is
+  $\mathbb{E}[\sum_{t=0}^{T-1} Q^\pi(s_t, a_t) \nabla_\theta \log \pi_\theta(a_t \mid s_t)]$.
+  With the average visitation $\bar d^\pi(s) = \frac{1}{T} \sum_{t=0}^{T-1} \Pr(s_t = s)$,
+  which also sums to 1, this is $T \, \mathbb{E}_{s \sim \bar d^\pi, a \sim \pi_\theta}[Q^\pi \nabla_\theta \log \pi_\theta]$,
+  where the state is understood to include $t$ if $Q^\pi$ depends on it.
+
+Slide 44 writes
+$\mathbb{E}[\sum_t Q^\pi(s_t, a_t) \nabla_\theta \log \pi_\theta(a_t \mid s_t)]$
+and $\mathbb{E}_{s \sim d^\pi, a \sim \pi}[Q^\pi(s, a) \nabla_\theta \log \pi_\theta(a \mid s)]$,
+without $\gamma^t$ and without a normalising constant. We read this as the
+lecture's shorthand. It is exact for $\gamma = 1$ (the first form) and for
+the normalised discounted visitation up to the positive factor
+$1/(1 - \gamma)$, which only rescales the step (the second form). With
+$\gamma < 1$, dropping $\gamma^t$ from the sum over a trajectory gives a
+different vector, which in general is not $\nabla_\theta J$. Many
+implementations do this anyway, and it weights late steps more than the
+discounted objective does. Read @eq-pg-theorem as "increase the
+log-probability of each action in proportion to how good it is". For a
+language model with a per-token Q-function this becomes a token-by-token
+reweighting of the log-probabilities, which is the template for everything
+that follows.
+
+## REINFORCE, the ratio objective and actor-critic {#sec-reinforce}
+
+Slides 45 and 46 make the policy gradient practical: they reduce its
+variance and rewrite it so that old samples can be reused.
+
+### REINFORCE with a baseline
+
+The Monte Carlo version of @eq-pg-theorem estimates $Q^\pi(s_t, a_t)$ by the
+observed return $G_t$; this is REINFORCE [@coqls1229-williams1992]. Its
+variance is large, because $G_t$ fluctuates even when the action was neither
+good nor bad. Slide 45 subtracts a **baseline** $b(s_t)$. Keeping the
+factor $\gamma^t$ of @eq-pg-theorem, the exact statement is
+
+$$
+\nabla_\theta J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\Big[ \sum_{t=0}^{T-1} \gamma^t \, \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, \underbrace{\big(G_t - b(s_t)\big)}_{\text{advantage}} \Big].
+$$ {#eq-reinforce}
+
+The slide omits $\gamma^t$, as on slide 44; for $\gamma = 1$ the two agree.
+
+::: {#prp-baseline}
+## A state-dependent baseline adds no bias
+If $b$ depends on the state but not on the action, then
+$\mathbb{E}_{a \sim \pi_\theta(\cdot \mid s)}[\nabla_\theta \log \pi_\theta(a \mid s) \, b(s)] = 0$,
+so @eq-reinforce holds for every such $b$.
+:::
+
+::: {.proof}
+$\mathbb{E}_a[\nabla_\theta \log \pi_\theta(a \mid s) b(s)] = b(s) \sum_a \nabla_\theta \pi_\theta(a \mid s) = b(s) \nabla_\theta 1 = 0$,
+the same computation as in @prp-causality. In @eq-reinforce, condition on the
+history up to $s_t$: the weight $\gamma^t b(s_t)$ is then fixed and the
+action term averages to zero. The baseline may also depend on $t$ or on
+anything else that is fixed before $a_t$ is drawn, but not on $a_t$ itself.
+:::
+
+The natural choice is $b(s) = v_\pi(s)$. Then
+$\mathbb{E}[G_t - v_\pi(s_t) \mid s_t, a_t] = q_\pi(s_t, a_t) - v_\pi(s_t) =: A^\pi(s_t, a_t)$,
+the **advantage**: how much better $a_t$ is than the policy's average action
+in $s_t$. Actions with positive advantage are made more likely and actions
+with negative advantage less likely, and an action that is merely typical
+receives almost no push. @sec-beyond-baseline shows the variance reduction
+with numbers.
+
+### The importance-sampling form
+
+The second line of slide 45 writes the objective with samples from the
+*previous* policy $\pi_{\theta_{\text{old}}}$, as
+$J(\theta) = \mathbb{E}_{\pi_{\theta_{\text{old}}}}[ r_t(\theta) A^{\pi_{\theta_{\text{old}}}}(s_t, a_t) ]$
+with the probability ratio
+$r_t(\theta) = \pi_\theta(a_t \mid s_t) / \pi_{\theta_{\text{old}}}(a_t \mid s_t)$.
+This expression is *not* the expected return @eq-J. At
+$\theta = \theta_{\text{old}}$ it equals
+$\mathbb{E}_{\pi_{\theta_{\text{old}}}}[A^{\pi_{\theta_{\text{old}}}}] = 0$,
+because the advantage averages to zero under its own policy, whereas
+$J(\theta_{\text{old}})$ is in general not zero. We therefore give it its own
+name, the **surrogate**
+
+$$
+L_{\theta_{\text{old}}}(\theta) = \mathbb{E}_{\tau \sim \pi_{\theta_{\text{old}}}}\Big[ \sum_t \gamma^t \, r_t(\theta) \, A^{\pi_{\theta_{\text{old}}}}(s_t, a_t) \Big],
+\qquad r_t(\theta) = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)} ,
+$$ {#eq-is}
+
+and read the slide's equation as shorthand for what the surrogate
+approximates: the *improvement* $J(\theta) - J(\theta_{\text{old}})$. Two
+facts, the first not on the slides, make this precise.
+
+::: {#prp-pdl}
+## Improvement of the return in terms of the old advantage
+For any two policies, with $A^{\text{old}} = A^{\pi_{\theta_{\text{old}}}}$
+and the same $p(s_0)$,
+$$
+J(\theta) - J(\theta_{\text{old}}) = \mathbb{E}_{\tau \sim \pi_\theta}\Big[ \sum_t \gamma^t A^{\text{old}}(s_t, a_t) \Big],
+$$
+assuming, in the finite-horizon case, that the old value functions are
+indexed by $t$ and vanish at $t = T$.
+:::
+
+::: {.proof}
+Write $A^{\text{old}}(s_t, a_t) = \mathbb{E}[r_t + \gamma v_{\text{old}}(s_{t+1}) - v_{\text{old}}(s_t) \mid s_t, a_t]$,
+which holds whatever policy chose $a_t$, because the transition law does not
+depend on the policy. Summing with weights $\gamma^t$ along a trajectory of
+$\pi_\theta$, the value terms telescope:
+$\sum_t \gamma^t (\gamma v_{\text{old}}(s_{t+1}) - v_{\text{old}}(s_t)) = -v_{\text{old}}(s_0)$
+(the last term vanishes because $v_{\text{old}}(s_T) = 0$, or because
+$\gamma^t \to 0$ for an infinite horizon). Taking expectations gives
+$J(\theta) - \mathbb{E}[v_{\text{old}}(s_0)] = J(\theta) - J(\theta_{\text{old}})$.
+:::
+
+The surrogate @eq-is differs from this exact expression in two places, and
+only one of them is an approximation.
+
+* *The actions: exact.* For a fixed state $s$, importance sampling moves the
+  expectation over actions from $\pi_\theta$ to $\pi_{\theta_{\text{old}}}$,
+  $$
+  \mathbb{E}_{a \sim \pi_\theta(\cdot \mid s)}\big[A(s, a)\big] = \sum_a \pi_{\theta_{\text{old}}}(a \mid s) \frac{\pi_\theta(a \mid s)}{\pi_{\theta_{\text{old}}}(a \mid s)} A(s, a) = \mathbb{E}_{a \sim \pi_{\theta_{\text{old}}}}\big[ r_t(\theta) A(s, a) \big],
+  $$
+  which requires $\pi_{\theta_{\text{old}}}(a \mid s) > 0$ wherever
+  $\pi_\theta(a \mid s) > 0$.
+* *The states: approximate.* In @prp-pdl the states are visited by the new
+  policy $\pi_\theta$; in @eq-is they are still visited by
+  $\pi_{\theta_{\text{old}}}$. This substitution is what makes
+  $L_{\theta_{\text{old}}}$ a surrogate rather than an identity, and it is
+  accurate only while $\pi_\theta$ stays close to $\pi_{\theta_{\text{old}}}$.
+
+The surrogate goes back to the conservative policy iteration of
+@coqls1229-kakade2002cpi, which is why the PPO paper calls it
+$L^{\text{CPI}}$. That paper writes it as an empirical average over sampled
+time steps,
+$L^{\text{CPI}}(\theta) = \hat{\mathbb{E}}_t[r_t(\theta) \hat A_t]$, without
+the weights $\gamma^t$; for $\gamma = 1$ and a fixed horizon this is @eq-is
+divided by $T$, a positive constant that does not change the maximiser.
+
+The surrogate and the true objective agree to first order at the current
+parameters. Since
+$\nabla_\theta r_t(\theta) = r_t(\theta) \nabla_\theta \log \pi_\theta(a_t \mid s_t)$
+and $r_t(\theta_{\text{old}}) = 1$,
+
+$$
+\nabla_\theta L_{\theta_{\text{old}}}(\theta) \Big|_{\theta = \theta_{\text{old}}}
+= \mathbb{E}_{\tau \sim \pi_{\theta_{\text{old}}}}\Big[ \sum_t \gamma^t \, \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, A^{\text{old}}(s_t, a_t) \Big]
+= \nabla_\theta J(\theta) \Big|_{\theta = \theta_{\text{old}}} .
+$$ {#eq-is-grad}
+
+The second equality is @eq-reinforce with the baseline
+$b = v_{\text{old}}$: by the tower rule $G_t - v_{\text{old}}(s_t)$ may be
+replaced by its conditional mean $A^{\text{old}}(s_t, a_t)$. This is the
+third line of slide 45. The values differ
+($L_{\theta_{\text{old}}}(\theta_{\text{old}}) = 0$, while
+$J(\theta_{\text{old}})$ need not be), but
+$J(\theta) \approx J(\theta_{\text{old}}) + L_{\theta_{\text{old}}}(\theta)$
+holds to first order around $\theta_{\text{old}}$, and both normalisations
+must use the same $\gamma^t$ weights for @eq-is-grad to hold. Away from
+$\theta_{\text{old}}$, the ratio form lets us take *several* gradient steps
+on one batch of samples, which is far cheaper than resampling after every
+step, because the batch was drawn from $\pi_{\theta_{\text{old}}}$ and the
+ratio corrects the action probabilities.
+
+The lecture contrasted the two families.
+
+* The *log-gradient* (score-function) update works in the log-probability
+  domain. It is numerically benign, but it is on-policy: each sample supports
+  one gradient step.
+* The *ratio* update reuses samples, but it divides by
+  $\pi_{\theta_{\text{old}}}$. In practice the ratio is computed as
+  $\exp(\log \pi_\theta - \log \pi_{\theta_{\text{old}}})$. For a whole
+  sequence it is a product of many per-token ratios, that is, the
+  exponential of a long sum, so it can explode or vanish and needs high
+  numerical precision. Optimising @eq-is directly is therefore unstable,
+  which is why it was not used much on its own until trust regions and
+  clipping (@sec-ppo) tamed it. @sec-beyond-ratio illustrates the second
+  point with a simple numerical model.
+
+### Advantage actor-critic
+
+Slide 46 attacks the variance problem by *learning* the baseline. An
+**actor** (the policy) and a **critic** $V_\phi(s) \approx v_\pi(s)$ are
+trained together:
+
+$$
+\theta \leftarrow \theta + \alpha_a \gamma^t \nabla_\theta \log \pi_\theta(a_t \mid s_t) \, A_t,
+\qquad
+\phi \leftarrow \phi - \alpha_c \nabla_\phi \big( G_t - V_\phi(s_t) \big)^2,
+\qquad A_t = G_t - V_\phi(s_t).
+$$ {#eq-a2c}
+
+The critic is regressed on observed returns, and its prediction serves as the
+baseline of @eq-reinforce. We keep the factor $\gamma^t$ so that the actor
+step is a stochastic version of @eq-reinforce; the slide, and many
+implementations, omit it (see @sec-pg). The slide also defines the **temporal-difference
+(TD) error**
+
+$$
+\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t),
+$$ {#eq-td}
+
+without saying how it enters. In class the lecturer said that the notation on
+this slide was not consistent, deferred it to the next lecture, and promised
+to revisit REINFORCE and actor-critic there. The role of $\delta_t$ is
+standard, and we fill it in here. If $V = v_\pi$ exactly then, with $r_t$
+the reward following $a_t$,
+
+$$
+\mathbb{E}[\delta_t \mid s_t, a_t] = r(s_t, a_t) + \gamma \sum_{s'} p(s' \mid s_t, a_t) v_\pi(s') - v_\pi(s_t) = q_\pi(s_t, a_t) - v_\pi(s_t) = A^\pi(s_t, a_t),
+$$
+
+using the $q_\pi$ recursion of @sec-returns-values. So $\delta_t$ is a *one-step*
+estimate of the advantage that can replace $A_t = G_t - V_\phi(s_t)$ in the
+actor update. The two choices trade bias for variance. With
+$A_t = G_t - V_\phi(s_t)$ the *policy-gradient estimate* stays unbiased for any
+critic, because $V_\phi$ depends only on the state (@prp-baseline); this does
+not make $G_t - V_\phi(s_t)$ an unbiased estimate of the advantage unless
+$V_\phi = v_\pi$, and its variance is high because it uses the whole sampled
+future. $\delta_t$ uses one reward and the critic's guess for the rest: it
+typically has lower variance, but it can introduce bias into the gradient
+estimate when the critic is inaccurate. The critic can likewise
+be trained on the TD target $r_t + \gamma V_\phi(s_{t+1})$ instead of $G_t$.
+Generalised advantage estimation (GAE) [@coqls1229-schulman2015gae], which
+PPO uses, is an exponentially weighted average of multi-step versions of
+$\delta_t$ that interpolates between the two. A2C itself is the synchronous
+variant of the asynchronous actor-critic of @coqls1229-mnih2016a3c.
+@sec-beyond-ac compares the three choices of $A_t$ in a small simulation.
+
+## Trust regions and clipping: TRPO and PPO {#sec-ppo}
+
+Slide 47 presents two ways to stabilise the ratio objective: a trust-region
+constraint (TRPO) and clipping (PPO).
+
+### TRPO
+
+TRPO [@coqls1229-schulman2015trpo] keeps the surrogate @eq-is but forbids
+large steps. As on slide 47, we write $\mathbb{E}_{\pi_{\text{old}}}$ for an
+average over states and actions visited by the old policy:
+
+$$
+\max_\theta \; L_{\theta_{\text{old}}}(\theta)
+\quad \text{subject to} \quad
+\mathbb{E}_{s \sim \pi_{\text{old}}}\big[ \mathrm{KL}\big( \pi_{\text{old}}(\cdot \mid s) \,\Vert\, \pi_\theta(\cdot \mid s) \big) \big] \le \delta .
+$$ {#eq-trpo}
+
+The constraint keeps the new policy in a region where the surrogate is
+trustworthy: the substitution of old-policy states for new-policy states in
+@eq-is is accurate only while the two policies are close.
+
+The following small-step analysis is not on the slides. Write
+$\theta = \theta_{\text{old}} + \Delta$ and
+$k(\theta) = \mathbb{E}_s \mathrm{KL}(\pi_{\text{old}} \Vert \pi_\theta) = \mathbb{E}_{s, a \sim \pi_{\text{old}}}[\log \pi_{\text{old}}(a \mid s) - \log \pi_\theta(a \mid s)]$.
+At $\Delta = 0$ the value is 0, and the gradient
+$-\mathbb{E}_{\pi_{\text{old}}}[\nabla_\theta \log \pi_\theta]$ is also 0 by the
+computation in @prp-causality. The Hessian is
+$F = -\mathbb{E}_{\pi_{\text{old}}}[\nabla_\theta^2 \log \pi_\theta] = \mathbb{E}_{\pi_{\text{old}}}[\nabla_\theta \log \pi_\theta \, \nabla_\theta \log \pi_\theta^\top]$,
+the Fisher information matrix. Hence $k \approx \frac{1}{2} \Delta^\top F \Delta$.
+Combining this with the linearisation $L_{\theta_{\text{old}}}(\theta) \approx g^\top \Delta$
+(recall $L_{\theta_{\text{old}}}(\theta_{\text{old}}) = 0$),
+where $g$ is the policy gradient @eq-is-grad, the Lagrangian condition
+$g = \lambda F \Delta$ gives a step along $F^{-1} g$, the *natural gradient*,
+scaled so that $\frac{1}{2} \Delta^\top F \Delta = \delta$. TRPO solves this
+with conjugate gradients and a line search, which works well but is
+complicated to implement.
+
+### PPO: the clipped surrogate
+
+PPO [@coqls1229-schulman2017ppo], developed at OpenAI, replaces the constraint
+by a simple change of the objective:
+
+$$
+L^{\text{CLIP}}(\theta) = \mathbb{E}\Big[ \min\Big( r_t(\theta) A_t, \; \operatorname{clip}\big(r_t(\theta), 1 - \epsilon, 1 + \epsilon\big) A_t \Big) \Big],
+$$ {#eq-ppo}
+
+with a small $\epsilon$; the paper suggests $\epsilon = 0.2$. The best way to
+understand @eq-ppo is case by case, for one term (@fig-ppo-clip).
+
+* $A_t > 0$ (a good action, whose probability we want to raise). For
+  $r_t(\theta) \le 1 + \epsilon$ the two arguments of the minimum coincide
+  (or the unclipped one is smaller), and the term is $r_t A_t$ with gradient
+  $A_t \nabla_\theta r_t$. For $r_t(\theta) > 1 + \epsilon$ the clipped
+  argument $(1 + \epsilon) A_t$ is the smaller one: the term is constant and
+  its gradient is **zero**. Raising the probability beyond $1 + \epsilon$
+  times its old value earns nothing more.
+* $A_t < 0$ (a bad action, whose probability we want to lower). The roles
+  of the two bounds swap. For $r_t(\theta) \ge 1 - \epsilon$ the term is
+  $r_t A_t$. For $r_t(\theta) < 1 - \epsilon$ it is the constant
+  $(1 - \epsilon) A_t$, again with zero gradient.
+
+When the lecture says that the term "becomes zero" outside the range, this
+is what is meant: the *gradient* of the term becomes zero once the ratio has
+moved past the boundary in the direction the advantage asks for. The minimum
+matters too. When the ratio has moved in the *wrong* direction (say
+$A_t > 0$ but $r_t < 1 - \epsilon$), the unclipped term is the smaller and
+is kept, so the gradient pulls the ratio back. Since every term is the
+minimum of the unclipped term and another number, $L^{\text{CLIP}} \le L^{\text{CPI}}$
+term by term: PPO is a pessimistic version of the surrogate, which ignores
+ratio changes only when they would make the objective look better, not when
+they make it worse. Near $r = 1$ the clipped and unclipped terms coincide,
+so at $\theta = \theta_{\text{old}}$ the gradient of $L^{\text{CLIP}}$ equals
+that of $L^{\text{CPI}}$, which by @eq-is-grad is $\nabla_\theta J(\theta_{\text{old}})$
+up to the positive normalisation discussed in @sec-reinforce.
+
+![One term of the PPO objective @eq-ppo as a function of the ratio, with
+$\epsilon = 0.2$ (shaded band $[0.8, 1.2]$). Left, $A_t = +1$: the objective
+follows $r A$ up to $1 + \epsilon$ and is flat (red) beyond it. Right,
+$A_t = -1$: it is flat below $1 - \epsilon$. The dashed line is the unclipped
+surrogate $L^{\text{CPI}}$; the clipped objective never exceeds
+it.](figures/lec22/coqls1229-ppo-clip.png){#fig-ppo-clip width=90%}
+
+### The clipped objective is a hinge loss
+
+The lecture remarked, without a slide, that @eq-ppo can be written as a hinge
+loss, like the one met earlier in the course for the geometric GAN and for
+robust classifier design. Here is the derivation. Let $s_t = \operatorname{sign}(A_t)$.
+
+*Case $A_t > 0$.* By the case analysis above,
+$\min(r, \operatorname{clip}(r, 1 - \epsilon, 1 + \epsilon)) = \min(r, 1 + \epsilon)$ for every $r > 0$,
+and $\min(r, c) = c - \max(0, c - r)$. Hence the term equals
+$A_t (1 + \epsilon) - A_t \max(0, 1 + \epsilon - r_t)$.
+
+*Case $A_t < 0$.* Multiplying by a negative number turns the minimum into a
+maximum, so the term is $A_t \max(r, \operatorname{clip}(r)) = A_t \max(r, 1 - \epsilon)$, and
+$\max(r, c) = c + \max(0, r - c)$. Hence the term equals
+$A_t (1 - \epsilon) - |A_t| \max(0, r_t - 1 + \epsilon)$.
+
+Both cases are one formula:
+
+$$
+\min\big( r_t A_t, \operatorname{clip}(r_t, 1 - \epsilon, 1 + \epsilon) A_t \big)
+= \underbrace{A_t + \epsilon |A_t|}_{\text{independent of } \theta}
+- |A_t| \, \max\Big( 0, \; \epsilon - s_t \big( r_t(\theta) - 1 \big) \Big).
+$$ {#eq-ppo-hinge}
+
+Maximising $L^{\text{CLIP}}$ is therefore minimising
+$\sum_t |A_t| \max(0, \epsilon - s_t (r_t(\theta) - 1))$. This is the SVM hinge
+loss $\max(0, \text{margin} - y \, f)$ with label $y = s_t$ (good or bad
+action), score $f = r_t(\theta) - 1$ (how far the probability has moved), margin
+$\epsilon$, and weight $|A_t|$. A sample whose ratio has already moved by more
+than the margin in the right direction is "correctly classified with margin"
+and contributes nothing, just as a support-vector machine ignores points
+beyond the margin. We also compared both sides of @eq-ppo-hinge numerically
+on a grid of ratios for several advantages (@sec-ch23-repro).
+
+### PPO in the RLHF pipeline
+
+For language models PPO is used with three networks besides the policy
+(@fig-ppo-grpo, top): a frozen *reference model* $\pi_{\text{ref}}$ (usually
+the supervised fine-tuned model), a frozen *reward model* $r_\varphi$, and a
+trained *value model* that supplies the baseline. Following
+@coqls1229-ouyang2022instructgpt, a per-token KL penalty to the reference is
+added to the reward, $r_t = r_\varphi(q, o_{\le t}) - \beta \log \frac{\pi_\theta(o_t \mid q, o_{< t})}{\pi_{\text{ref}}(o_t \mid q, o_{< t})}$,
+in order to mitigate over-optimisation of the reward model (equation (2)
+of @coqls1229-shao2024deepseekmath). The advantages $A_t$ for every token are
+then computed by GAE from these rewards and the value model. The value
+model is usually as large as the policy, which is the cost that GRPO removes.
+
+## GRPO: group-relative advantages {#sec-grpo}
+
+Slides 48 and 49 introduce GRPO and compare it with PPO.
+
+### The objective
+
+GRPO was introduced with DeepSeekMath [@coqls1229-shao2024deepseekmath,
+Section 4.1] and is, as the lecture said, the main workhorse for updating
+language models today and for the reward alignment of diffusion models in
+the next lectures. Slide 48 writes it as
+
+$$
+\begin{aligned}
+\mathcal{J}_{\text{GRPO}}(\theta) = \mathbb{E}\bigg[ \frac{1}{G} \sum_{i=1}^{G} \bigg( & \min\Big( \frac{\pi_\theta(o_i \mid q)}{\pi_{\theta_{\text{old}}}(o_i \mid q)} A_i, \;
+\operatorname{clip}\Big( \frac{\pi_\theta(o_i \mid q)}{\pi_{\theta_{\text{old}}}(o_i \mid q)}, 1 - \epsilon, 1 + \epsilon \Big) A_i \Big) \\
+& - \beta \, \mathbb{D}_{\text{KL}}\big( \pi_\theta \,\Vert\, \pi_{\text{ref}} \big) \bigg) \bigg],
+\end{aligned}
+$$ {#eq-grpo}
+
+where the expectation is over prompts $q \sim P(Q)$ and groups
+$\{o_i\}_{i=1}^G \sim \pi_{\theta_{\text{old}}}(O \mid q)$, and
+
+$$
+A_i = \frac{r_i - \operatorname{mean}(\{r_1, r_2, \ldots, r_G\})}{\operatorname{std}(\{r_1, r_2, \ldots, r_G\})} .
+$$ {#eq-grpo-adv}
+
+For each prompt $q$ a *group* of $G$ outputs is sampled from the old policy,
+each output gets a scalar reward $r_i$ (from a reward model, or from a simple
+rule such as "is the final answer correct" or "is the format right"), and the
+rewards are standardised within the group. Compared with PPO, the lecture
+singled out two differences.
+
+1. *The objective is the PPO objective summed over the group.* The clipped
+   term has the form of @eq-ppo, with the ratio of whole outputs. In the paper's
+   own equation (3) the ratio and the KL term are applied per token,
+   $\frac{1}{G} \sum_i \frac{1}{|o_i|} \sum_{t=1}^{|o_i|} \{ \ldots \}$, with
+   every token of $o_i$ receiving the same advantage $\hat A_{i,t} = A_i$
+   (outcome supervision, Section 4.1.2); slide 48 shows the sequence-level
+   form. A KL penalty to the reference policy is added to the loss rather
+   than to the reward. The lecture called this regularisation "not that
+   critical" for the idea of GRPO; we return to its role below.
+2. *The advantage is not learned.* In PPO, $A_t$ comes from a value model
+   that must be trained alongside the policy and evaluated at every
+   intermediate step. GRPO has no value model at all: the baseline is the
+   mean reward of the whole group for the same prompt, the sample's own
+   reward included, as written in @eq-grpo-adv (@fig-ppo-grpo, bottom).
+
+![PPO versus GRPO for a language model, redrawn after Figure 4
+of @coqls1229-shao2024deepseekmath. Top: PPO trains a value model next to the
+policy and computes per-token advantages by GAE from a KL-shaped reward.
+Bottom: GRPO samples a group $o_1, \ldots, o_G$ for the same prompt, scores
+each output once, and standardises the scores within the group; the KL to the
+reference enters the loss directly. Orange boxes are trained, blue boxes are
+frozen or are not networks.](figures/lec22/coqls1229-ppo-grpo.png){#fig-ppo-grpo width=100%}
+
+### Why a group statistic can replace a value network
+
+For a single-step problem (one prompt, one output, one reward at the end) the
+value of the state is
+$V(q) = \mathbb{E}_{o \sim \pi_{\theta_{\text{old}}}(\cdot \mid q)}[r(q, o)]$,
+and the group mean is a Monte Carlo estimate of this quantity from $G$
+samples. If $V(q)$ itself were subtracted, @prp-baseline would apply directly:
+it depends on the prompt only, so it adds no bias. The group mean is not quite
+such a baseline, because it contains the sample's own reward $r_i$ and
+therefore depends on the action $o_i$; @prp-baseline does not cover it as it
+stands. A *leave-one-out* mean, over the other $G - 1$ samples only, is
+independent of $o_i$ given $q$ and is covered by @prp-baseline.
+@sec-beyond-baseline works out the relation between the two: without
+standardisation, the full-group-mean advantages are exactly $\frac{G-1}{G}$
+times the leave-one-out ones, for any samples; with independent on-policy
+samples this means the full group mean shrinks the expected gradient by that
+factor without changing its direction. DeepSeekMath gives the practical reason for
+avoiding a value network: in the language-model setting the reward model
+usually scores only the last token, which makes a value function that is
+accurate at every token hard to train, and the value network is as large as
+the policy.
+
+*What the standard deviation does.* Dividing by the group's standard
+deviation makes the advantages invariant to the scale and offset of the
+reward: replacing every $r_j$ by $a r_j + c$ with $a > 0$ leaves @eq-grpo-adv
+unchanged (apart from the small constant that implementations add to the
+denominator). The price is that each prompt's contribution is multiplied by
+$1/\operatorname{std}$, a random factor computed from the same samples, so
+the result is no longer an unbiased estimate of $\nabla_\theta J$, nor in
+general of a fixed reweighting of it. @sec-beyond-baseline discusses when this
+reweighting matters.
+
+*Groups with equal rewards.* If all $G$ rewards are equal (every answer right,
+or every answer wrong), the standard deviation is zero. With the small
+constant in the denominator, all advantages are then zero, so the clipped
+term of @eq-grpo contributes no gradient for that prompt: the group carries
+no *reward* signal. The KL term is computed separately and still pulls the
+policy towards $\pi_{\text{ref}}$ on these samples.
+
+### The KL term as a leash
+
+The term $\beta \, \mathbb{D}_{\text{KL}}(\pi_\theta \Vert \pi_{\text{ref}})$ ties the
+policy to the reference model. Without it, nothing prevents the policy from
+moving all of its probability to whatever the reward model happens to score
+highest, including outputs that exploit errors of the reward model; the
+DeepSeekMath paper motivates the KL penalty in PPO in these terms
+("to mitigate over-optimization of the reward model"). The lecture treated
+the term only briefly, calling it "not that critical" for the idea of GRPO.
+
+*How GRPO estimates the KL.* DeepSeekMath does not compute the KL exactly but
+uses, per sample (per token in the paper), the estimator
+
+$$
+\mathbb{D}_{\text{KL}}\big[ \pi_\theta \Vert \pi_{\text{ref}} \big] \approx \rho - \log \rho - 1, \qquad \rho = \frac{\pi_{\text{ref}}(o \mid q)}{\pi_\theta(o \mid q)},
+$$ {#eq-k3}
+
+(equation (4) of @coqls1229-shao2024deepseekmath). Two of its properties are
+easy to check. It is never negative, because $x - \log x - 1 \ge 0$ for
+$x > 0$ (the function is convex with minimum 0 at $x = 1$). And it is
+unbiased when $o \sim \pi_\theta$:
+$\mathbb{E}_{\pi_\theta}[\rho] = \sum_o \pi_{\text{ref}}(o) = 1$ (assuming
+$\pi_\theta > 0$ wherever $\pi_{\text{ref}} > 0$) and
+$\mathbb{E}_{\pi_\theta}[-\log \rho] = \mathrm{KL}(\pi_\theta \Vert \pi_{\text{ref}})$, so
+$\mathbb{E}_{\pi_\theta}[\rho - \log \rho - 1] = \mathrm{KL}(\pi_\theta \Vert \pi_{\text{ref}})$.
+In GRPO, however, the samples come from $\pi_{\theta_{\text{old}}}$, so the
+estimate is unbiased only at $\theta = \theta_{\text{old}}$.
+
+@sec-beyond-kl goes further than the lecture. It derives the optimum of the
+*ideal* KL-regularised objective, shows what the gradient of @eq-k3 estimates,
+and explains why actual GRPO is not guaranteed to reach that ideal optimum.
+
+### PPO and GRPO side by side
+
+| | PPO (RLHF form) | GRPO |
+|---|---|---|
+| Baseline for the advantage | a learned value model $V_\phi$, evaluated per token | the mean reward of a group of $G$ outputs for the same prompt |
+| Advantage | GAE from the value model and per-token rewards | group-standardised outcome reward, @eq-grpo-adv |
+| Networks trained | policy and value model | policy only |
+| KL to reference | inside the per-token reward | added to the loss, estimator @eq-k3 |
+| Trust region | clipping, @eq-ppo | the same clipping |
+| Typical reward | reward model | reward model or a rule-based checker |
+
+: PPO and GRPO for language models. Both may sample several outputs per prompt; the difference lies in where the baseline comes from. {#tbl-ppo-grpo}
+
+@tbl-ppo-grpo summarises the comparison of slide 49.
+
+## Summary of the lecture's two axes {#sec-ch23-summary}
+
+The lecture closed by organising policy optimisation along two independent
+choices.
+
+*How is the advantage obtained?* Classical policy-gradient methods
+(REINFORCE with a baseline, actor-critic) estimate a time-dependent,
+step-dependent advantage. Actor-critic learns it with a critic while the
+policy is updated, and PPO inherits this through its value model and GAE.
+GRPO removes the *learned value model*: it still estimates an advantage, but
+from a simple, often rule-checkable reward for each complete output, with the
+group's reward statistics as the baseline. This is one way to lift the
+difficulty of learning an accurate value function.
+
+*How is the policy updated?* Either with the log-probability gradient
+$\nabla_\theta \log \pi_\theta \cdot A$, which works in the stable
+log-probability domain but uses each sample once, or with the importance
+ratio $r_t(\theta)$, which reuses samples but needs high numerical precision
+and has to be stabilised by a trust region (TRPO) or by clipping to a fixed
+range $[1 - \epsilon, 1 + \epsilon]$ (PPO). GRPO combines the simple group
+advantage with the clipped ratio update.
+
+More broadly, RL began with estimating value or Q-functions; with language
+models the trend moved to updating the policy directly without learning any
+value function. Methods that do use value gradients, estimated directly from
+data, have their own advantages, and both kinds of approach remain in use.
+This mirrors the HJB picture at the start: the optimal control is the value
+gradient, and one can either estimate the value or optimise the control
+directly.
+
+## Worked examples {#sec-ch23-worked}
+
+This section reproduces, with two short programs, the numbers of the two
+examples of the main text: the two-state MDP of @exm-mdp and one GRPO step.
+Both need only NumPy and run in about a second; we used NumPy 2.5. Numbers in
+the figures and in @sec-ch23-beyond come from separate experiments, which
+@sec-ch23-repro describes.
+
+### The two-state MDP: Bellman equation, value iteration, Q-learning
+
+The first program solves @exm-mdp in the three ways of @sec-returns-values and
+@sec-qlearning: the Bellman equation of the uniform policy as the linear
+system @eq-bellman-matrix, the optimality equation by value
+iteration (@prp-contraction), and the same $q_*$ by tabular Q-learning @eq-qupdate from
+a single simulated trajectory.
+
+```{.python}
+import numpy as np
+
+gamma = 0.9
+# P[s, a, s'] and r(s, a); states 0 = far, 1 = near;
+# actions 0 = wait, 1 = go
+P = np.array([[[1.0, 0.0], [0.2, 0.8]],
+              [[0.0, 1.0], [1.0, 0.0]]])
+R = np.array([[0.0, -1.0],
+              [1.0, 6.0]])
+
+# Bellman equation of the uniform policy as a linear system
+pi = np.full((2, 2), 0.5)
+P_pi = np.einsum("sa,sat->st", pi, P)
+r_pi = (pi * R).sum(axis=1)
+v_pi = np.linalg.solve(np.eye(2) - gamma * P_pi, r_pi)
+print("v_pi =", v_pi.round(4))
+
+# value iteration: v <- max_a [ r(s,a) + gamma sum_s' p(s'|s,a) v(s') ]
+v = np.zeros(2)
+for k in range(300):
+    v = (R + gamma * P @ v).max(axis=1)
+q = R + gamma * P @ v
+print("v_* =", v.round(4), " greedy =", q.argmax(axis=1))
+print("q_* =", q.round(4).tolist())
+
+# tabular Q-learning, one trajectory, uniformly random actions
+rng = np.random.default_rng(0)
+Q, n, s = np.zeros((2, 2)), np.zeros((2, 2)), 0
+for step in range(50000):
+    a = rng.integers(2)
+    s2 = rng.choice(2, p=P[s, a])
+    n[s, a] += 1
+    target = R[s, a] + gamma * Q[s2].max()   # sample backup
+    Q[s, a] += (target - Q[s, a]) / n[s, a] ** 0.7
+    s = s2
+print("Q =", Q.round(3).tolist())
+print("max |Q - q_*| =", np.abs(Q - q).max().round(3))
+```
+
+Output (NumPy 2.x):
+
+```
+v_pi = [10.8242 15.2198]
+v_* = [19.3023 23.3721]  greedy = [1 1]
+q_* = [[17.3721, 19.3023], [22.0349, 23.3721]]
+Q = [[17.305, 19.194], [21.953, 23.306]]
+max |Q - q_*| = 0.108
+```
+
+The first line matches the hand computation in @exm-mdp, the second the
+hand check of the policy "always go", and the last two show that Q-learning
+recovers $q_*$ to within about 0.1 from samples alone, with no access to
+$P$, for this seed. The curve in panel (c) of @fig-mdp averages 10 seeds of
+the same algorithm; its settings are listed in @sec-ch23-repro.
+
+### One GRPO step by hand
+
+Consider the smallest possible "language model": one prompt, four possible
+answers, a softmax policy with logits $\theta$, and reward 1 for answer 2 and
+0 otherwise. The reference logits $(1, 0.5, 0, -0.5)$ give
+$\pi_{\text{ref}} = (0.455, 0.276, 0.167, 0.102)$. Take one group of $G = 4$
+answers, $o = (2, 0, 2, 1)$, sampled from
+$\pi_{\theta_{\text{old}}} = \pi_{\text{ref}}$. The rewards are $r = (1, 0, 1, 0)$,
+with mean 0.5 and standard deviation 0.5 (population standard deviation;
+with the $G - 1$ denominator it would be 0.577 and every advantage would shrink
+by the same factor). By @eq-grpo-adv the advantages are $A = (+1, -1, +1, -1)$.
+Suppose a candidate update moves the logits by $(-0.15, -0.30, +0.55, 0)$, giving
+$\pi_\theta = (0.397, 0.207, 0.294, 0.103)$. @tbl-grpo-group lists the clipped
+terms of @eq-grpo with $\epsilon = 0.2$.
+
+| $i$ | $o_i$ | $A_i$ | ratio | $r A$ | clip $\cdot A$ | min | surrogate gradient |
+|---|---|---|---|---|---|---|---|
+| 1 | 2 | $+1$ | 1.755 | 1.755 | 1.200 | 1.200 | zero |
+| 2 | 0 | $-1$ | 0.871 | $-0.871$ | $-0.871$ | $-0.871$ | active |
+| 3 | 2 | $+1$ | 1.755 | 1.755 | 1.200 | 1.200 | zero |
+| 4 | 1 | $-1$ | 0.750 | $-0.750$ | $-0.800$ | $-0.800$ | zero |
+
+: The clipped surrogate terms of one GRPO group. The ratio is $\pi_\theta(o_i) / \pi_{\theta_{\text{old}}}(o_i)$. The last column refers to the clipped surrogate term only: "zero" means the clipped branch is active and the term contributes no gradient. {#tbl-grpo-group}
+
+The correct answer's probability has already grown by 75%, well past
+$1 + \epsilon$, so the surrogate terms of samples 1 and 3 no longer push.
+Answer 1's probability has fallen by 25%, past $1 - \epsilon$, so sample 4's
+term stops pushing as well. *In the clipped surrogate* only sample 2 (answer
+0, ratio 0.871) still contributes a gradient; the surrogate averages to
+$0.182$. The full objective also contains $-\beta$ times the KL estimates
+@eq-k3, which for the four samples are $(0.132, 0.010, 0.132, 0.046)$, with
+mean 0.080. Their gradient with respect to $\theta$ is
+$(1 - \rho) \nabla_\theta \log \pi_\theta(o_i)$, nonzero for all four samples here
+because no $\rho$ equals 1, so in the full objective every sample still
+contributes a gradient through the KL term, pulling the policy back towards
+$\pi_{\text{ref}}$. With $\beta = 1$ the group's objective is
+$0.182 - 0.080 = 0.102$. The exact
+$\mathrm{KL}(\pi_\theta \Vert \pi_{\text{ref}})$ is 0.052. The estimate of 0.080 is
+higher because these four samples were drawn from $\pi_{\text{old}}$, not from
+$\pi_\theta$, and four samples are few; the estimator is unbiased only under
+$\pi_\theta$.
+
+The second program reproduces this table.
+
+```{.python}
+import numpy as np
+
+
+def softmax(z):
+    e = np.exp(z - z.max())
+    return e / e.sum()
+
+
+eps, beta = 0.2, 1.0
+reward = np.array([0.0, 0.0, 1.0, 0.0])   # answer 2 is correct
+logits = np.array([1.0, 0.5, 0.0, -0.5])
+p_ref = p_old = softmax(logits)            # first iteration
+
+o = np.array([2, 0, 2, 1])                 # a group of G = 4 answers
+r = reward[o]
+A = (r - r.mean()) / r.std()               # group-relative advantage
+print("rewards", r, " advantages", A)
+
+dz = np.array([-0.15, -0.30, 0.55, 0.0])   # a candidate update
+p_new = softmax(logits + dz)
+ratio = p_new[o] / p_old[o]
+clipped = np.clip(ratio, 1 - eps, 1 + eps)
+surr = np.minimum(ratio * A, clipped * A)
+rho = p_ref[o] / p_new[o]
+k3 = rho - np.log(rho) - 1                 # KL estimator, >= 0
+kl = (p_new * np.log(p_new / p_ref)).sum()
+print("ratios       ", ratio.round(4))
+print("clipped terms", surr.round(4))
+print("k3           ", k3.round(4))
+print("J_GRPO =", (surr - beta * k3).mean().round(4),
+      " exact KL =", kl.round(4))
+```
+
+Output:
+
+```
+rewards [1. 0. 1. 0.]  advantages [ 1. -1.  1. -1.]
+ratios        [1.7546 0.8713 1.7546 0.7499]
+clipped terms [ 1.2    -0.8713  1.2    -0.8   ]
+k3            [0.1322 0.0099 0.1322 0.0457]
+J_GRPO = 0.1022  exact KL = 0.0522
+```
+
+## Beyond the lecture: supplementary analyses {#sec-ch23-beyond}
+
+Nothing in this section was presented in the lecture. It collects numerical
+experiments and derivations that illustrate or examine statements of the
+main text. The experiments are our own small simulations, not results from
+the cited papers, and @sec-ch23-repro lists the settings needed to repeat them.
+
+### The HJB equation on a one-dimensional example {#sec-beyond-lqr}
+
+Take the setting of @eq-ch23-ustar with $\dot x = u$ (so $f_0 = 0$), no running
+state cost ($R_0 = 0$), and a terminal cost
+$\Phi(x) = \frac{\lambda}{2}(x - y)^2$ that pulls the final state towards a
+target $y$. Try $V(t, x) = (x - y)^2 / (2 c(t))$ with
+$c(t) = 1/\lambda + T - t$. Then $\partial_t V = (x - y)^2 / (2 c^2)$ and
+$\partial_x V = (x - y)/c$, so $\partial_t V - \frac{1}{2}(\partial_x V)^2 = 0$:
+the PDE holds, and $V(T, x) = \Phi(x)$. The optimal control
+$u^* = -(x - y)/c(t)$ steers towards $y$, more strongly as the deadline
+approaches. Along an optimal path $(x - y)/c$ stays constant, so the paths are
+straight lines, and the path from $x_0$ ends at
+$x(T) = y + (x_0 - y)\,\frac{1/\lambda}{1/\lambda + T}$, short of the target,
+because arriving exactly would cost too much control. With $\lambda = 10$,
+$T = 1$ and $y = 1$, the path from $x_0 = -1$ ends at $x(T) = 0.818$.
+
+![The HJB equation for $\dot x = u$, cost $\int \frac{1}{2}u^2\,d\tau + \frac{\lambda}{2}(x(T) - y)^2$, with $\lambda = 10$, $y = 1$, $T = 1$. (a) The value function $V(t, x)$ (shading), the optimal control field $u^* = -\partial_x V$ (grey arrows), and five optimal paths (red), which are straight lines heading towards $y = 1$. (b) $V(0, x)$ from the closed form (black) and from the backward recursion $V_k(x) = \min_u \{ h \frac{1}{2}u^2 + V_{k+1}(x + h u) \}$ on a grid of 701 states and 1201 controls, with step $h = 0.25$ and $h = 0.05$; on $[-1.5, 2.5]$ the curves differ by at most $6 \times 10^{-4}$.](figures/lec22/coqls1229-hjb-lqr.png){#fig-hjb-lqr width=100%}
+
+Panel (a) of @fig-hjb-lqr is @eq-ch23-ustar in one picture: the arrows of
+$u^* = -\partial_x V$ point down the slope of $V$, and following them gives
+the optimal paths. The arrows grow near $t = T$, where the same distance must
+be covered in less time. Panel (b) solves the same problem without the PDE,
+by the backward recursion @eq-dp with a finite step, and recovers the same
+$V$. In this example even the coarse step $h = 0.25$ is accurate, because the
+optimal control is constant along each path, so holding it constant over a
+step loses nothing; the small remaining error comes from interpolating $V$
+between grid points. In general the recursion approaches the HJB solution
+only as $h \to 0$.
+
+### Sequence-level importance ratios {#sec-beyond-ratio}
+
+@sec-reinforce noted that the ratio of a whole sequence is a product of
+per-token ratios and needs high numerical precision. @fig-ratio puts numbers
+on this with a simple model, which is an assumption made for illustration
+rather than a measurement. Suppose that after a small update each token's
+log-ratio $\log \pi_\theta - \log \pi_{\theta_{\text{old}}}$ is independent
+with mean 0 and standard deviation $0.05$. A single token's ratio then lies
+outside $[0.8, 1.2]$ with probability about $10^{-4}$. The log of the sequence
+ratio is a sum of $L$ such terms, so its standard deviation grows like
+$0.05\sqrt{L}$: 0.16 for $L = 10$, 0.50 for $L = 100$, 1.58 for $L = 1000$.
+In 20 000 simulated sequences of 1000 tokens, 90% of the sequence ratios fall
+outside $[0.8, 1.2]$ and the largest is about 1300, although no single token
+changed much. In 16-bit floating point, $\exp(x)$ overflows for
+$x > 11.1$. This is consistent with PPO and GRPO forming and clipping the
+ratio per token (in GRPO's equation (3), as noted in @sec-grpo) rather than
+per sequence; we do not claim it is the only reason for that choice.
+
+![How sequence-level importance ratios spread with length, under the illustrative model in which each token's log-ratio is independent $\mathcal{N}(0, 0.05^2)$. (a) Histogram of $\log_{10}$ of the sequence ratio $\prod_t r_t$ for $L = 1, 10, 100, 1000$ tokens (20 000 sequences each; the narrow shaded band is $[0.8, 1.2]$). (b) Fraction of sequence ratios outside $[1 - \epsilon, 1 + \epsilon]$ with $\epsilon = 0.2$, against $L$ (red), compared with a single token's ratio (dashed, about $10^{-4}$).](figures/lec22/coqls1229-ratio.png){#fig-ratio width=100%}
+
+### Three advantage estimates on the two-state MDP {#sec-beyond-ac}
+
+@fig-pg-mdp compares the advantage estimates of @sec-reinforce on the MDP
+of @exm-mdp. The policy is a tabular softmax,
+$\pi_\theta(a \mid s) \propto \exp \theta_{s,a}$, started uniform, where
+$J = v_\pi(\text{far}) = 10.82$; the best achievable value is
+$v_*(\text{far}) = 19.30$. Each update uses four episodes of 60 steps from the
+far state ($\gamma^{60} \approx 0.002$, so truncation hardly matters), the
+actor step @eq-a2c with the factor $\gamma^t$, step size 0.05 for the actor
+and 0.1 for the critic, and a critic initialised at zero. Progress is
+measured by the exact $J(\theta)$ of each policy (from @eq-bellman-matrix),
+so the curves show only the noise of the updates.
+
+* *No baseline* ($A_t = G_t$): after 50 updates the mean over 10 seeds is
+  $J = 18.42$, with standard deviation 1.52 across seeds.
+* *Learned baseline* ($A_t = G_t - V_\phi(s_t)$, critic regressed on $G_t$):
+  $J = 18.84$, standard deviation 0.24.
+* *TD error* ($A_t = \delta_t$, critic trained on the TD target): standard
+  deviation 0.06, the smallest, but at first the policy moves the *wrong*
+  way. With $V_\phi = 0$ initially, $\delta_t = r_t$: the advantage is just
+  the immediate reward. In the far state "wait" earns 0 and "go" earns $-1$,
+  so the actor learns to wait, and the mean $J$ drops to about 8 before the
+  critic has learned that "go" leads to the valuable near state. This shows
+  the bias that $\delta_t$ can introduce while the critic is inaccurate.
+
+All three reach $J \approx 19.25$ after 400 updates. In this run the two
+unbiased estimates differ mainly in noise, and the TD version, whose critic
+starts out inaccurate, in the early direction of the steps.
+
+![Policy-gradient methods on the two-state MDP of @exm-mdp, with a tabular softmax policy. The vertical axis is the exact value $J(\theta) = v_{\pi_\theta}(\text{far})$ of the current policy; lines are the mean over 10 seeds and bands are $\pm$ one standard deviation. Grey: REINFORCE with $A_t = G_t$. Blue: REINFORCE with a learned baseline, $A_t = G_t - V_\phi(s_t)$. Red: actor-critic with the TD error $A_t = \delta_t$, which has the lowest variance but first follows its untrained critic in the wrong direction. Dotted: the optimum $v_*(\text{far}) = 19.30$.](figures/lec22/coqls1229-pg-mdp.png){#fig-pg-mdp width=90%}
+
+### Group baselines: leave-one-out, group mean, standardisation {#sec-beyond-baseline}
+
+This subsection makes precise the remarks on GRPO's baseline in @sec-grpo,
+for a single prompt with $G$ outputs drawn independently from the current
+policy $\pi_\theta$ (on-policy, so that the score-function estimator is
+unbiased) and $J(\theta) = \mathbb{E}_{o \sim \pi_\theta}[r(o)]$. Write
+$\bar r = \frac{1}{G} \sum_j r_j$ for the full group mean and
+$\bar r_{-i} = \frac{1}{G-1} \sum_{j \ne i} r_j$ for the leave-one-out mean.
+
+*Leave-one-out.* $\bar r_{-i}$ is a function of the other samples only, which
+are independent of $o_i$. Hence
+$\mathbb{E}[\nabla \log \pi_\theta(o_i) \, \bar r_{-i}] = \mathbb{E}[\nabla \log \pi_\theta(o_i)] \, \mathbb{E}[\bar r_{-i}] = 0$,
+the argument of @prp-baseline, and
+$\frac{1}{G} \sum_i \nabla \log \pi_\theta(o_i) (r_i - \bar r_{-i})$ is an
+unbiased estimate of $\nabla_\theta J$.
+
+*Full group mean.* Directly from the definitions,
+
+$$
+r_i - \bar r = r_i - \frac{r_i}{G} - \frac{G - 1}{G} \bar r_{-i} = \frac{G - 1}{G} \big( r_i - \bar r_{-i} \big)
+$$ {#eq-loo}
+
+for every sample, not only in expectation. This identity is pure algebra: it
+holds for any rewards and any way the samples were drawn, so the
+unstandardised advantages with the full group mean are always exactly
+$\frac{G-1}{G}$ times the leave-one-out advantages. What needs conditions is
+the link to the true gradient. With independent on-policy samples the
+leave-one-out estimator is unbiased, so the full-mean estimator has mean
+$\frac{G-1}{G} \nabla_\theta J$ (same direction, smaller step) and the same noise
+relative to its mean. With old-policy samples, ratios and clipping as in
+@eq-grpo, the samples are on-policy only at the first inner step, where
+$\theta = \theta_{\text{old}}$; there the unbiasedness and the relation to
+$\nabla_\theta J$ carry over, and at later inner steps they are no longer
+guaranteed, although the $\frac{G-1}{G}$ scaling of the advantages remains.
+
+*Standardisation.* Dividing by the group standard deviation $\hat\sigma$
+changes two things. The advantages become invariant to $r \mapsto a r + c$
+with $a > 0$, so the step no longer depends on the reward's units. And each
+prompt's contribution is multiplied by $1 / \hat\sigma$, a random factor that
+depends on the same samples. For a binary reward with success probability
+$p$ and large $G$, $\hat\sigma \approx \sqrt{p(1 - p)}$, so prompts that are
+almost always or almost never solved are weighted up relative to the
+unstandardised estimator; with many prompts this changes the relative
+weights of their gradients, and the expected update is in general not
+parallel to $\nabla_\theta J$. For a *single* prompt with a binary reward the
+direction is preserved: given $o_i$, the advantage depends only on $r(o_i)$
+and on the number of correct answers among the other samples, which is
+independent of $o_i$. A short calculation with
+$\sum_a \pi_\theta(a)(e_a - \pi_\theta) = 0$ then shows that the expected
+estimate is a scalar multiple of
+$\nabla_\theta J = \sum_{a : r(a) = 1} \pi_\theta(a)(e_a - \pi_\theta)$.
+
+*A numerical check.* Use the one-step model of @sec-ch23-worked with
+$\pi_\theta = \pi_{\text{ref}}$, so the correct answer has probability 0.167.
+For a softmax policy $\nabla_\theta \log \pi_\theta(a) = e_a - \pi_\theta$, so
+$\nabla_\theta J = \pi \odot (r - \pi^\top r) = (-0.076, -0.046, 0.139, -0.017)$.
+@fig-baseline shows estimates from 20 000 groups of $G = 8$. The means are
+$(-0.077, -0.046, 0.140, -0.017)$ with no baseline and
+$(-0.076, -0.046, 0.140, -0.017)$ with the leave-one-out mean, both unbiased
+within simulation error; $(-0.067, -0.040, 0.122, -0.015)$ with the full
+group mean, which is $\frac{7}{8}$ of the exact gradient; and
+$(-0.166, -0.100, 0.303, -0.037)$ with standardisation, the exact gradient
+times 2.17 in this single-prompt example. The large-$G$ approximation above
+would give $\frac{7}{8} / \sqrt{0.167 \cdot 0.833} = 2.35$; the difference
+comes from the randomness of $\hat\sigma$ at $G = 8$. Since the scales
+differ, we compare noise relative to the mean, the total variance divided by
+the squared norm of the mean: 0.62 without a baseline, 0.54 for both the
+leave-one-out and the full group mean (equal, by @eq-loo), and 0.43 with
+standardisation. Finally, a group contains no correct answer with
+probability $(1 - 0.167)^8 = 0.231$ (simulation: 0.230); such groups carry
+no reward signal, a real cost of group methods on hard prompts.
+
+![Estimating the policy gradient of the one-step model from groups of $G = 8$, sampled from the current policy. Left: mean $\pm$ one standard deviation of the estimate of $\partial J / \partial \theta_2$ (the logit of the correct answer) over 20 000 groups, for no baseline, the leave-one-out mean, the full group mean, and GRPO's mean/std standardisation. The dotted line is the exact value and the dashed line $\frac{G-1}{G}$ times it. Right: total variance divided by the squared norm of the mean, a scale-free measure of noise.](figures/lec22/coqls1229-baseline.png){#fig-baseline width=90%}
+
+### The KL-regularised optimum and the KL estimator {#sec-beyond-kl}
+
+The lecture did not derive the following results. The first describes an
+*ideal* objective, and the rest explain why actual GRPO need not reach its
+optimum.
+
+::: {#prp-tilt}
+## The optimum of the ideal KL-regularised objective
+Consider a single prompt with a finite set of outputs and $\pi_{\text{ref}}(o) > 0$
+for every output $o$, and let $\beta > 0$. Over all distributions $\pi$ on
+the outputs, the objective
+$\mathbb{E}_{o \sim \pi}[r(o)] - \beta \, \mathrm{KL}(\pi \Vert \pi_{\text{ref}})$,
+with the exact KL divergence, is maximised by
+$$
+\pi^*(o) = \frac{1}{Z} \, \pi_{\text{ref}}(o) \exp\big( r(o) / \beta \big), \qquad Z = \sum_o \pi_{\text{ref}}(o) e^{r(o)/\beta}.
+$$
+:::
+
+::: {.proof}
+Write $\pi_{\text{ref}}(o) e^{r(o)/\beta} = Z \pi^*(o)$. Then
+$$
+\mathbb{E}_\pi[r] - \beta \sum_o \pi(o) \log \frac{\pi(o)}{\pi_{\text{ref}}(o)}
+= - \beta \sum_o \pi(o) \log \frac{\pi(o)}{\pi_{\text{ref}}(o) e^{r(o)/\beta}}
+= - \beta \, \mathrm{KL}(\pi \Vert \pi^*) + \beta \log Z ,
+$$
+and $\mathrm{KL}(\pi \Vert \pi^*) \ge 0$ with equality only at $\pi = \pi^*$.
+For infinitely many outputs the same argument needs
+$\mathbb{E}_{\pi_{\text{ref}}}[e^{r/\beta}] < \infty$, so that $Z$ is finite.
+:::
+
+This is the discrete version of the *reward-tilted target distribution* from
+the stochastic-optimal-control part of this unit (slide 3 of the deck): the
+pretrained model reweighted by $\exp(r/\beta)$. Small $\beta$ gives a
+distribution concentrated on high reward; large $\beta$ keeps it close to
+$\pi_{\text{ref}}$. For the one-step model of @sec-ch23-worked with $\beta = 1$,
+$\pi^*$ gives the correct answer probability
+$0.167 e / (0.167 e + 0.833) = 0.353$, and gradient ascent on the exact
+objective reaches the same value (@sec-ch23-repro).
+
+@prp-tilt is a statement about the ideal objective, not about GRPO. Actual
+GRPO differs in four ways: the reward is replaced by sample-dependent
+standardised advantages, the objective is clipped, the samples come from
+$\pi_{\theta_{\text{old}}}$, and the KL divergence is replaced by the
+estimator @eq-k3. None of these is accounted for in @prp-tilt, so GRPO is not
+guaranteed to converge to $\pi^*$.
+
+*The gradient of the KL estimator.* The last of these differences can be made
+precise. In @eq-grpo the samples are drawn once from $\pi_{\theta_{\text{old}}}$
+and held fixed during the inner steps, and the KL term is not multiplied by
+the ratio. Differentiating the estimate for one fixed sample $o$ with respect
+to $\theta$ gives
+$\nabla_\theta(\rho - \log \rho - 1) = (1 - \rho) \nabla_\theta \log \pi_\theta(o)$,
+since $\nabla_\theta \rho = -\rho \nabla_\theta \log \pi_\theta$. Its expectation
+over $o \sim \pi_{\theta_{\text{old}}}$ depends on where it is evaluated.
+
+* *At $\theta = \theta_{\text{old}}$* (the first inner step), the sampling
+  distribution is $\pi_\theta$ itself, and
+  $$
+  \mathbb{E}_{o \sim \pi_\theta}\big[ (1 - \rho) \nabla_\theta \log \pi_\theta(o) \big]
+  = \sum_o \nabla_\theta \pi_\theta(o) - \sum_o \pi_{\text{ref}}(o) \nabla_\theta \log \pi_\theta(o)
+  = \nabla_\theta \mathrm{KL}(\pi_{\text{ref}} \Vert \pi_\theta),
+  $$
+  because the first sum is $\nabla_\theta 1 = 0$. So the expected gradient is
+  that of $\mathrm{KL}(\pi_{\text{ref}} \Vert \pi_\theta)$, the divergence in
+  the other direction, although the *value* of the estimator is unbiased for
+  $\mathrm{KL}(\pi_\theta \Vert \pi_{\text{ref}})$. In general the two
+  gradients differ; they coincide to first order near $\pi_{\text{ref}}$, and
+  both vanish at $\pi_\theta = \pi_{\text{ref}}$.
+* *At $\theta \ne \theta_{\text{old}}$* (later inner steps), the expectation
+  is $\sum_o \pi_{\theta_{\text{old}}}(o)(1 - \rho(o)) \nabla_\theta \log \pi_\theta(o)$,
+  which in general is the gradient of neither divergence.
+
+For the per-token form of the paper the same computation applies to each
+token's conditional distribution given its prefix, with the prefix treated
+as a fixed sample. We evaluated these expectations exactly, by enumerating
+the four answers of the one-step model. At $\theta = \theta_{\text{old}}$
+with logits $(0.3, -0.2, 0.9, 0.1)$, $\mathbb{E}[\nabla k_3]$ and
+$\nabla \mathrm{KL}(\pi_{\text{ref}} \Vert \pi_\theta)$ are both
+$(-0.220, -0.133, 0.262, 0.091)$, while
+$\nabla \mathrm{KL}(\pi_\theta \Vert \pi_{\text{ref}}) = (-0.221, -0.134, 0.284, 0.070)$.
+With samples from $\pi_{\text{ref}}$ and $\theta$ moved to logits
+$(0.7, 0.2, 0.6, -0.4)$, the three vectors are $(-0.091, -0.055, 0.118, 0.028)$,
+$(-0.104, -0.063, 0.151, 0.016)$ and $(-0.117, -0.071, 0.180, 0.008)$.
+
+*A simulated leash.* @fig-grpo-leash runs a simplified GRPO on the one-step
+model for several $\beta$. Larger $\beta$ holds the policy closer to the
+reference, as the KL term is meant to. With $\beta = 1$, however, the
+probability of the correct answer settles at 0.625, well above the 0.353 of
+$\pi^*$, consistent with the differences listed above. Standardising the
+rewards in particular multiplies them by roughly $1/\hat\sigma > 1$ here,
+which acts like a smaller $\beta$. The leash is real, but its length depends
+on these implementation details.
+
+![A simplified GRPO on a one-step "language model" with four possible answers, of which one is correct (reward 1, otherwise 0); the reference policy gives the correct answer probability 0.167. Each iteration samples $G = 8$ answers from the current policy, standardises the rewards as in @eq-grpo-adv, and takes 4 gradient steps on @eq-grpo with $\epsilon = 0.2$ and the KL estimator @eq-k3. The curves are averages over 10 seeds. Larger $\beta$ holds the policy closer to the reference: after 300 iterations $\mathrm{KL}(\pi_\theta \Vert \pi_{\text{ref}}) = 1.77, 1.70, 1.45, 0.53$ for $\beta = 0, 0.04, 0.2, 1$, and the probability of the correct answer settles at $0.998, 0.987, 0.935, 0.625$.](figures/lec22/coqls1229-grpo-leash.png){#fig-grpo-leash width=90%}
+
+## Reproducing the experiments {#sec-ch23-repro}
+
+The two programs of @sec-ch23-worked reproduce the examples of the main text. The
+other figures and the numbers quoted in @sec-ch23-beyond come from our own
+scripts, which are not included in this note; @tbl-repro lists the settings
+needed to repeat each experiment. All randomness is seeded with NumPy's
+`default_rng`.
+
+| Result | Settings |
+|---|---|
+| @fig-trellis | 4 stages, 3 states, edge costs integers 1--9 from seed 3, terminal costs $(4, 0, 6)$; checked against brute force over all 81 paths |
+| @fig-mdp (b) | value iteration from $v_0 = 0$; $v_*$ from the linear solve for the greedy policy |
+| @fig-mdp (c) | seeds 0--9; 50 000 steps from *far*; uniform random actions; $Q_0 = 0$; $\alpha = n(s, a)^{-0.7}$ |
+| @fig-hjb-lqr | $\lambda = 10$, $y = 1$, $T = 1$; 701 states on $[-3, 4]$, 1201 controls on $[-15, 15]$, linear interpolation |
+| @fig-ratio | seed 0; 20 000 sequences per length; token log-ratios $\mathcal{N}(0, 0.05^2)$ |
+| @fig-pg-mdp | seeds 0--9; 400 updates of 4 episodes of 60 steps; $\theta_0 = 0$, $V_\phi = 0$; steps 0.05 and 0.1 |
+| @fig-baseline | seed 1; 20 000 groups of $G = 8$ sampled from $\pi_{\text{ref}}$ |
+| @fig-grpo-leash | seeds 0--9; 300 iterations, $G = 8$, 4 inner steps, step size 0.3, $\epsilon = 0.2$, $\theta_0$ = reference logits |
+| @eq-ppo-hinge, @eq-loo, @prp-tilt, KL-estimator gradients | exact computation on a grid of ratios, a random vector, and the four-answer model; no sampling |
+
+: Settings of the experiments in this note. {#tbl-repro}
+
+## Connections and further reading {#sec-ch23-further}
+
+*Backwards.* @sec-hjb-vs-bellman places this lecture next to the
+stochastic-optimal-control lecture: a Bellman recursion is a discretised HJB
+equation, and a greedy action plays the role of the value gradient
+$-\nabla_x V$. The KL penalty of GRPO points to the same target as the SOC
+formulation, the reward-tilted reference model, but only in an idealised
+sense: the tilted model is the optimum of the expected reward minus the exact
+$\mathrm{KL}(\pi \Vert \pi_{\text{ref}})$ (@prp-tilt), and actual GRPO, with
+standardised advantages, clipping, old-policy samples and a sampled KL
+estimate, is not guaranteed to reach it (@sec-beyond-kl).
+
+*Forwards.* The lecturer announced that the next lecture would first revisit
+REINFORCE and the actor-critic slide (@sec-reinforce), with the notation
+cleaned up, and then turn to reward fine-tuning of diffusion and flow models.
+There the denoising chain is the MDP: the state is the noisy sample and the
+time step, the action is the next, less noisy sample, the reward arrives only
+at the final image, and the policy-gradient, PPO and GRPO machinery of this
+chapter is applied to it.
+
+*Sources.* The MDP, Bellman and Q-learning material on slides 33-41 is
+standard introductory RL material. DQN is described in
+@coqls1229-mnih2013atari and @coqls1229-mnih2015dqn, and the target-network
+mechanics in @coqls1229-vanhasselt2016double. The policy-gradient theorem is in
+@coqls1229-sutton2000pg and REINFORCE in @coqls1229-williams1992. The surrogate
+$L^{\text{CPI}}$ comes from @coqls1229-kakade2002cpi, TRPO from
+@coqls1229-schulman2015trpo, GAE from @coqls1229-schulman2015gae, actor-critic
+in its asynchronous form from @coqls1229-mnih2016a3c, and PPO from
+@coqls1229-schulman2017ppo (equations (6)-(8) there are $L^{\text{CPI}}$, $L^{\text{CLIP}}$
+and the KL-penalised variant). RLHF with a per-token KL penalty is from
+@coqls1229-ouyang2022instructgpt, and GRPO from Section 4.1
+of @coqls1229-shao2024deepseekmath. The Viterbi algorithm is
+from @coqls1229-viterbi1967.
+
+---
+
+*Based on the scribe note of Chaebeen Bang, with the materials from Gyuseong Lee and Junhyeok Yang. Edited by Jong Chul Ye.*

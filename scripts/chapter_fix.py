@@ -102,7 +102,11 @@ def roster_editor(scribe_repo: Path) -> str:
 
 
 def roster_credits(scribe_repo: Path) -> dict[str, str]:
-    """GitHub login -> the spelling the book credits that person by."""
+    """GitHub login, lower-cased -> the spelling the book credits that person by.
+
+    GitHub logins ignore case, and the roster does not always use the case the
+    note does: lec21's roster had HEMMO0208 and the note hemmo0208, and the
+    chapter step stopped on "not in the roster" (2026-12-18)."""
     import yaml
     path = scribe_repo / "roster.yml"
     if not path.exists():
@@ -114,14 +118,14 @@ def roster_credits(scribe_repo: Path) -> dict[str, str]:
     out = {}
     for s in data.get("students") or []:
         if isinstance(s, dict) and s.get("github"):
-            out[s["github"]] = (s.get("credit") or s.get("name") or "").strip()
+            out[str(s["github"]).strip().lower()] = (s.get("credit") or s.get("name") or "").strip()
     return out
 
 
 def credit_line(base: str, materials: list[str], who: dict[str, str],
                 editor: str = "Jong Chul Ye") -> str:
     def name(login: str) -> str:
-        n = who.get(login)
+        n = who.get(login.strip().lower())
         if not n:
             raise SystemExit(
                 f"{login} is not in the roster, so there is no spelling to "

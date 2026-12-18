@@ -173,6 +173,30 @@ def uncommitted() -> set[str]:
 
 DUPLICATE = re.compile(r"Duplicate identifier '([^']+)'")
 
+# What promote.py seeds and the Chapter step replaces. A chapter still carrying
+# any of it was never finished: lecture 21 reached the publish step on
+# 2026-12-18 as promote.py left it -- its DRAFT comment naming the merge
+# sources, a Draft callout, and a credit line of GitHub logins -- because the
+# Chapter step had stopped early and was recorded as done. The gate looked for
+# grading detail and broken links only, and passed it.
+UNFINISHED = [
+    (re.compile(r"DRAFT seeded by scripts/promote\.py"), "promote.py's DRAFT comment is still in it"),
+    (re.compile(r"^:::+\s*\{\.callout-\w+\}\s*\n##\s*Draft\b", re.M), "it still opens with the Draft callout"),
+    (re.compile(r"^\*Scribe notes for this lecture:", re.M), "its credit line is promote.py's list of logins"),
+]
+
+
+def gate_unfinished() -> list[str]:
+    """Chapters that are still promote.py's draft (chapter_fix.py --apply not run)."""
+    bad = []
+    for f in sorted((REPO / "chapters").glob("*.qmd")):
+        text = f.read_text(encoding="utf-8", errors="replace")
+        for pat, why in UNFINISHED:
+            if pat.search(text):
+                bad.append(f"chapters/{f.name}: not finished -- {why}; run the Chapter step "
+                           "(chapter_fix.py --apply with --base and --materials)")
+    return bad
+
 
 def defined_in(label: str) -> list[str]:
     """Chapter stems whose source defines `label` ({#label} or a cell's label:)."""
@@ -254,6 +278,15 @@ def main() -> int:
     if not build_bad:
         print("  clean.")
     failures += build_bad
+
+    print("--- unfinished chapters ---")
+    draft_bad, aside3 = not_this_push(gate_unfinished(), args.chapter)
+    aside += aside3
+    for b in draft_bad:
+        print(f"  BLOCKING {b}")
+    if not draft_bad:
+        print("  none.")
+    failures += draft_bad
 
     print("--- publishable check ---")
     check = REPO / "scripts" / "check_publishable.py"

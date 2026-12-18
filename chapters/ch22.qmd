@@ -1,10 +1,663 @@
 ---
-title: "LLaDA and MMaDA"
+title: "Alignment I: Stochastic Optimal Control, Pontryagin's Principle and the HJB Equation"
 ---
 
-::: {.callout-note}
-## Not yet written
-Lecture 21 of AI618, given 2026-12-01. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
+
+<!--
+Lecture 21 of AI618 (2026-12-01), taught from `Part 10 - Alignment of
+Diffusion and Flow Models_v7.pptx` slides 1-30.
+
+Built on the scribe note of hemmo0208, with the materials from Seungku Kim,
+Jongbok Lee.
+
+Written at stage 5 on 2026-12-18 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+<!--
+Lecture 21 of AI618 (2026-12-01), taught from
+"Part 10 - Alignment of Diffusion and Flow Models.pdf", physical PDF pages 1-30.
+Written from the recording transcript and the deck.
+Page 4 (section title) was only flicked past; page 31 ("Quick Sum-up") was not
+shown; pages 32 onward (RL basics) belong to the next lecture.
+The lecture ended in the middle of the HJB derivation (pages 27-28); the
+deterministic and stochastic HJB derivations, the verification argument, the
+LQ certainty-equivalence proof and the Doob h-transform / Gaussian example are
+completed here beyond what was said in class, and are labeled as such.
+-->
+
+## Overview {#sec-l21-overview}
+
+This lecture opens Part 10 of the course, alignment of diffusion and flow models. So far a generative model was trained to reproduce a data distribution. Alignment starts from a pretrained model that we can sample from and a reward model that scores samples (aesthetics, prompt fidelity, drug-likeness of a molecule), and asks for a new model whose samples score higher while staying close to the pretrained one.
+
+Page 3 lists the four topics of Part 10:
+
+1. Stochastic optimal control (SOC): reward-tilted targets, Girsanov and KL between SDEs, Pontryagin's principle, the Hamilton-Jacobi-Bellman (HJB) equation. This lecture.
+2. Reinforcement learning basics: MDPs, Bellman equations, policy gradients, PPO, GRPO. RL is SOC restricted to discrete-time Markov transitions.
+3. Reward fine-tuning of diffusion models: DDPO, Diffusion-DPO, DanceGRPO, Adjoint Matching, which can be derived from either the RL or the SOC side.
+4. The regression view of alignment: reward score matching, reward-weighted regression, DiffusionNFT, AWM, RAM. The control/RL formulations reduce to regression losses, much as denoising score matching and conditional flow matching reduced generative modeling to regression.
+
+The lecture is one chain of equalities. Sampling from $p^\star \propto p^{\mathrm{base}} e^{-g}$ is variational inference over path measures; the KL divergence that appears splits into a path-space KL plus an expected terminal cost; Girsanov's theorem turns the path-space KL into the control energy $\tfrac12\int\|\alpha_t\|^2dt$; so reward alignment is a stochastic optimal control problem. Two classical solution methods follow: Pontryagin's principle, a necessary condition that is practical for deterministic flow models (illustrated by RF-Inversion [@rout2025rfinversion]), and the HJB equation, whose solution gives the optimal control as minus the gradient of the value function. That last fact organizes the rest of Part 10: reward-weighted regression, reward score matching and DiffusionNFT [@zheng2026diffusionnft] all approximate the value gradient.
+
+The note covers physical PDF pages 1-30 of the deck [@lecture-slides-alignment]. Pages 9-21 are slides by Byoungwoo Park [@park2025soc], used with permission. Page 4 (a section title) was only flicked past, page 31 ("Quick Sum-up") was not shown, and pages 32 onward belong to the next lecture. The HJB pages were shown in the order 29, 30, 27, 28, and the lecture ended before the derivation on page 28; here they appear in order 27-30 with the derivations completed. Material beyond the lecture is marked.
+
+## Notation and conventions {#sec-l21-notation}
+
+The deck combines slides from several sources, and the letters $g$, $h$, $R$, $\phi$, $\Phi$ change meaning between them. We keep the slide notation in each section and collect it here.
+
+| Symbol | Meaning |
+|---|---|
+| $t\in[0,1]$ (SOC part), $t\in[0,T]$ (PMP/HJB part) | time; $X_0$ is the initial state, $X_1$ (or $x(T)$) the terminal state |
+| $X_t$, $x(t)$, $x_t$ | state of the stochastic / deterministic system |
+| $W_t$ | standard Brownian motion in $\mathbb{R}^d$ |
+| $b_t(x)$, $\sigma_t$ | drift and diffusion coefficient of the base (pretrained) SDE |
+| $\alpha_t(x)$, $\alpha_t^\theta(x)$ | control in the alignment setting, entering the drift as $\sigma_t\alpha_t$; $\theta$ = network parameters |
+| $u$, $u_t$, $u(t)$ | generic control in the optimal-control slides |
+| $p^{\mathrm{base}}$, $p^\star$ | terminal law of the pretrained model and the tilted target |
+| $\mathbb{P}^{\mathrm{base}}$, $\mathbb{P}^{\mathrm{cont}}$, $\mathbb{P}^\star$ | path measures (laws of the whole trajectory $X_{0:1}$) of the base, controlled and target processes |
+| $g(x)$ (pages 9-21) | Gibbs energy / terminal cost; reward $r=-g$ |
+| $Z$ | normalizing constant $\mathbb{E}_{\mathbb{P}^{\mathrm{base}}}[e^{-g(X_1)}]$ |
+| $f(x,u)$ | controlled dynamics $\dot x=f(x,u)$ |
+| $g(x,u)$, $h(x)$ (pages 7, 23-24) | running cost and terminal cost in the PMP slides |
+| $R(t,x,u)$, $\phi$ or $\Phi$ (pages 6, 8, 27-30) | running cost and terminal cost in the HJB slides |
+| $H(x,u,p)=g(x,u)+p^\top f(x,u)$ | Hamiltonian (minimum-principle convention of page 24) |
+| $p(t)$, $p_t$ | adjoint state (costate) |
+| $V(t,x)$ | value function, the optimal cost-to-go from state $x$ at time $t$ |
+| $\nabla V$, $D^2V$ | spatial gradient and Hessian of $V$ |
+
+In the SOC part (pages 5-21) time runs forward from $X_0$ at $t=0$ to the generated sample $X_1$ at $t=1$; $X_0$ is Gaussian noise or a fixed point depending on the model, which matters (@rem-l21-initial-law). In RF-Inversion (pages 25-26) $t=0$ is the image and $t=1$ is the noise. Gradients are column vectors; page 24 writes $\partial H/\partial x$ as a row vector and transposes it.
+
+## The optimal control problem {#sec-l21-setting}
+
+### From an SDE to a controlled SDE (page 5)
+
+Recall the forward SDE from the diffusion-model lectures,
+$$
+dX_t = f(X_t,t)\,dt + \sigma_t\,dW_t .
+$$ {#eq-l21-uncontrolled}
+Page 5 adds a second drift term $u(X_t,t)$ that we are free to design:
+$$
+dX_t = \big[f(X_t,t) + u(X_t,t)\big]\,dt + \sigma_t\,dW_t .
+$$ {#eq-l21-controlled-generic}
+The term $u$ is the control. It depends on the current state and time, so it is a feedback law, a policy in RL language. Steering the drift along the path changes the law of the endpoint $X_1$ (@fig-l21-controlled-sde).
+
+![Top: an uncontrolled SDE carries $X_0$ to some $X_1$. Bottom: an added drift $u(X_t,t)$, the control, reshapes the terminal distribution (deck page 5).](figures/lec21/hemmo0208-slides-controlled-sde.png){#fig-l21-controlled-sde width=75%}
+
+### The cost functional (page 6)
+
+The control is chosen to minimize
+$$
+J(u) = \mathbb{E}\left[\phi\big(x(T)\big) + \int_{t_0}^{T} R\big(\tau, x(\tau), u(\tau)\big)\,d\tau\right].
+$$ {#eq-l21-cost}
+The **terminal cost** $\phi(x(T))$ scores the final state; in alignment it is a negative reward. The **running cost** $R$ penalizes effort along the way. Without it the problem is badly posed, since many paths reach a good endpoint and nothing rules out wild controls. The expectation averages over random trajectories.
+
+The field comes from aerospace navigation, and the lecture's analogy was a rocket: reaching the target is the terminal cost, the fuel burned on the way is the running cost. In alignment the fuel will turn out to be the KL divergence from the pretrained model.
+
+### Deterministic and stochastic problems, and how to solve them (page 7)
+
+![Taxonomy of optimal control (deck page 7). The deterministic problem (ODE dynamics, no expectation) is solved via Pontryagin's principle (necessary condition) or the HJB equation (necessary and sufficient); the stochastic problem has the stochastic minimum principle, the stochastic HJB equation, and, in discrete time, reinforcement learning.](figures/lec21/hemmo0208-slides-oc-taxonomy.png){#fig-l21-taxonomy width=85%}
+
+If $\sigma_t\equiv 0$ in @eq-l21-controlled-generic, the dynamics become an ODE $\dot x(t) = f(x(t),u(t))$, the trajectory is determined by the initial condition and the control, and the expectation in @eq-l21-cost disappears. This is the deterministic optimal control problem; with $\sigma_t\ne0$ it is the stochastic one (SOC). @fig-l21-taxonomy shows the solution methods:
+
+* Pontryagin's minimum principle (PMP) gives necessary conditions: an optimal $u$ comes with an adjoint trajectory satisfying certain ODEs.
+* The HJB equation gives a necessary and sufficient condition, in the sense of @sec-l21-hjb: a smooth solution certifies optimality. The Bellman equation of RL descends from it.
+* Stochastic problems have a stochastic minimum principle and a stochastic HJB equation.
+* Reinforcement learning is the discrete-time, Markov-transition version of SOC. It relates to continuous-time SOC as DDPM relates to the SDE formulation of diffusion.
+
+The course focuses on PMP and HJB (the dashed box on page 7).
+
+### Special cases: optimal transport, Schrodinger bridge, RL (page 8)
+
+![The general cost @eq-l21-cost specializes to optimal transport, the Schrodinger bridge and discounted RL (deck page 8).](figures/lec21/hemmo0208-slides-oc-special-cases.png){#fig-l21-special-cases width=85%}
+
+Three familiar problems are special cases of @eq-l21-cost (@fig-l21-special-cases):
+
+* Optimal transport: dynamics $dx_t = u_t\,dt$ and running cost $R = \tfrac12\|u\|^2$. Minimizing $\int_0^1 \tfrac12\|u_t\|^2dt$ over velocity fields that carry one given distribution to another is the Benamou-Brenier form of quadratic OT, seen earlier with rectified flow. Both endpoint laws are constrained, so there is no terminal cost (or an infinite penalty on the wrong terminal law).
+* Schrodinger bridge: the same running cost with noise, $dx_t = u_t\,dt + \sqrt{\varepsilon}\,dW_t$, and an expectation. Both endpoint laws are again constrained.
+* Reinforcement learning: Markov kernels $x_{t+1}\sim P(\cdot\mid x_t,u_t)$ in discrete time and a discounted objective $\mathbb{E}\big[\sum_{t\ge0}\gamma^t R(x_t,u_t)\big]$. The slide calls $R$ a cost; RL usually maximizes a reward. Deferred to the next lecture.
+
+## Reward alignment as sampling from a tilted target {#sec-l21-tilted}
+
+### The basic setup (pages 9-10)
+
+Let $p^{\mathrm{base}}$ be the distribution of a pretrained generative model and $g$ an energy (a negative reward). Page 9 states the goal: sample from the **tilted** target
+$$
+p^\star(x) = \frac{1}{Z}\,p^{\mathrm{base}}(x)\,e^{-g(x)},
+\qquad Z = \int p^{\mathrm{base}}(x)\,e^{-g(x)}\,dx .
+$$ {#eq-l21-tilted}
+The Gibbs weight $e^{-g}$ up-weights low-energy (high-reward) samples, and $p^\star$ stays absolutely continuous with respect to $p^{\mathrm{base}}$, so it never puts mass where the pretrained model has none. In class @eq-l21-tilted was called the most principled target for reward alignment.
+
+The difficulty is that we can sample from $p^{\mathrm{base}}$ but cannot evaluate its density. Diffusion and flow models transport noise to data without giving $p^{\mathrm{base}}(x)$ in usable form, and learning a density directly (energy-based models) does not scale well to high dimension. So instead of evaluating $p^{\mathrm{base}}e^{-g}$ and running MCMC, we modify the sampler. Page 10 motivates this: posing the problem on a stochastic dynamical system gives more modeling freedom.
+
+### Generalization to path measures (pages 11-12)
+
+![Tilting a path measure (deck page 12, after [@park2025soc]). The base generative process defines $\mathbb{P}^{\mathrm{base}}(X_{0:1})$; the target reweights whole paths by $e^{-g(X_1)}$, which depends only on the endpoint; the controlled process with extra drift $\sigma_t\alpha^\theta_t$ defines $\mathbb{P}^{\mathrm{cont}}(X_{0:1})$.](figures/lec21/hemmo0208-slides-tilted-path-measure.png){#fig-l21-path-measure width=85%}
+
+Suppose the base sampler is an SDE
+$$
+dX_t = b_t(X_t)\,dt + \sigma_t\,dW_t, \qquad t\in[0,1].
+$$ {#eq-l21-base-sde}
+Besides a terminal law, this SDE defines a probability measure $\mathbb{P}^{\mathrm{base}}$ on whole trajectories $X_{0:1}$, a **path measure** (@fig-l21-path-measure). Page 11 lifts @eq-l21-tilted from points to paths:
+$$
+\mathbb{P}^\star(X_{0:1}) = \frac{1}{Z}\,\mathbb{P}^{\mathrm{base}}(X_{0:1})\,e^{-g(X_1)},
+\qquad Z = \mathbb{E}_{\mathbb{P}^{\mathrm{base}}}\big[e^{-g(X_1)}\big].
+$$ {#eq-l21-tilted-path}
+Path measures have no Lebesgue density, so @eq-l21-tilted-path is shorthand for $d\mathbb{P}^\star/d\mathbb{P}^{\mathrm{base}} = e^{-g(X_1)}/Z$. The only change from page 10 is the subscript $0{:}1$: the measure lives on trajectories, while the weight depends only on the endpoint, because the reward is a terminal cost. The $X_1$-marginal of $\mathbb{P}^\star$ is $p^{\mathrm{base}}(x)e^{-g(x)}/Z = p^\star(x)$, so @eq-l21-tilted is recovered. Langevin dynamics, whose drift is a score, is one example of a base sampler of the form @eq-l21-base-sde.
+
+Page 12 introduces the **controlled generative process**
+$$
+dX_t = \big[b_t(X_t) + \sigma_t\,\alpha^\theta_t(X_t)\big]\,dt + \sigma_t\,dW_t ,
+$$ {#eq-l21-controlled-sde}
+with path measure $\mathbb{P}^{\mathrm{cont}}$. The control is multiplied by the same $\sigma_t$ as the noise ("be careful, this is $\sigma_t$ in front"); Girsanov's theorem will show why, since drift perturbations are measured in units of the noise. @eq-l21-controlled-sde defines a family of path measures indexed by $\alpha^\theta$, and the task is to find the $\alpha$ for which $\mathbb{P}^{\mathrm{cont}} = \mathbb{P}^\star$.
+
+## Variational inference and the KL decomposition {#sec-l21-kl}
+
+Page 13 rewrites the target by multiplying and dividing by $\mathbb{P}^{\mathrm{cont}}$,
+$$
+\mathbb{P}^\star(X_{0:1}) \propto \frac{\mathbb{P}^{\mathrm{base}}(X_{0:1})}{\mathbb{P}^{\mathrm{cont}}(X_{0:1})}\,\mathbb{P}^{\mathrm{cont}}(X_{0:1})\,e^{-g(X_1)},
+$$
+the usual variational-inference step of writing an intractable target relative to a tractable proposal. Page 14 then minimizes $\operatorname{KL}(\mathbb{P}^{\mathrm{cont}}\,\|\,\mathbb{P}^\star)$, reverse-KL variational inference, as when maximizing an ELBO.
+
+::: {#prp-l21-kl-decomp}
+## KL decomposition (page 14)
+Assume $\mathbb{P}^{\mathrm{cont}}\ll\mathbb{P}^{\mathrm{base}}$, $0 < Z < \infty$, and $\mathbb{E}_{\mathbb{P}^{\mathrm{cont}}}|g(X_1)|<\infty$. Then
+$$
+\operatorname{KL}\big(\mathbb{P}^{\mathrm{cont}}\,\|\,\mathbb{P}^\star\big)
+= \operatorname{KL}\big(\mathbb{P}^{\mathrm{cont}}\,\|\,\mathbb{P}^{\mathrm{base}}\big)
++ \mathbb{E}_{\mathbb{P}^{\mathrm{cont}}}\big[g(X_1)\big] + \log Z .
+$$ {#eq-l21-kl-decomp}
+Consequently
+$$
+\mathbb{P}^\star = \operatorname*{arg\,min}_{\mathbb{Q}}\Big\{\operatorname{KL}\big(\mathbb{Q}\,\|\,\mathbb{P}^{\mathrm{base}}\big) + \mathbb{E}_{\mathbb{Q}}\big[g(X_1)\big]\Big\},
+$$ {#eq-l21-kl-argmin}
+where the minimum is over all path measures $\mathbb{Q}\ll\mathbb{P}^{\mathrm{base}}$, and the minimum value is $-\log Z$.
 :::
+
+::: {.proof}
+By @eq-l21-tilted-path, $d\mathbb{P}^\star/d\mathbb{P}^{\mathrm{base}} = e^{-g(X_1)}/Z$ is strictly positive, so $\mathbb{P}^{\mathrm{cont}}\ll\mathbb{P}^\star$ and the chain rule for Radon-Nikodym derivatives gives
+$$
+\log\frac{d\mathbb{P}^{\mathrm{cont}}}{d\mathbb{P}^\star}
+= \log\frac{d\mathbb{P}^{\mathrm{cont}}}{d\mathbb{P}^{\mathrm{base}}} - \log\frac{d\mathbb{P}^\star}{d\mathbb{P}^{\mathrm{base}}}
+= \log\frac{d\mathbb{P}^{\mathrm{cont}}}{d\mathbb{P}^{\mathrm{base}}} + g(X_1) + \log Z .
+$$
+Taking $\mathbb{E}_{\mathbb{P}^{\mathrm{cont}}}$ of both sides gives @eq-l21-kl-decomp. Since $\log Z$ does not depend on $\mathbb{P}^{\mathrm{cont}}$, minimizing the left side and the right side are the same problem. The left side is nonnegative and vanishes if and only if $\mathbb{P}^{\mathrm{cont}}=\mathbb{P}^\star$, which gives @eq-l21-kl-argmin and the minimum value $-\log Z$.
+:::
+
+In @eq-l21-kl-argmin, $\mathbb{E}[g(X_1)] = -\mathbb{E}[r(X_1)]$ is the negative reward and $\operatorname{KL}(\mathbb{Q}\|\mathbb{P}^{\mathrm{base}})$ is a regularizer that keeps fine-tuned trajectories close to the pretrained ones: the "reward minus KL" objective of RLHF, on path space. The minimum value gives $-\log Z$ as a variational problem (the Gibbs variational principle).
+
+The same identity holds for the terminal distributions, which makes the equivalence explicit. Write the energy as a scaled reward, $g=-r/\beta$ with a temperature $\beta>0$, so that $p^\star\propto p^{\mathrm{base}}e^{-g}=p^{\mathrm{base}}e^{r/\beta}$. Then for any $q\ll p^{\mathrm{base}}$,
+$$
+\mathbb{E}_q[r]-\beta\operatorname{KL}\big(q\,\|\,p^{\mathrm{base}}\big)=\beta\log Z-\beta\operatorname{KL}\big(q\,\|\,p^\star\big),
+$$ {#eq-l21-kl-reward}
+which is maximized only at $q=p^\star$. So the tilted target @eq-l21-tilted is exactly the KL-regularized reward maximizer, and @eq-l21-kl-argmin is its path-space lift.
+
+Pages 14-21 write the objective with $-\mathbb{E}[g(X_1)]$, while pages 9 and 11 define the target with $e^{-g}$. The two agree only if $g$ is read as a reward, i.e. the target is $\propto e^{+g}$, which is how it was described in class ("the reward you maximize"). We keep $e^{-g}$ and therefore write $+\mathbb{E}[g(X_1)]$; substituting $g=-r$ gives the slide's form. Page 14 also drops the constant $\log Z$, which does not affect the argmin.
+
+## Girsanov's theorem and the KL divergence between SDEs {#sec-l21-girsanov}
+
+The KL term in @eq-l21-kl-decomp is a divergence between two path measures. Pages 15-16 claim that for the controlled SDE it equals the control energy. The tool is Girsanov's theorem (pages 18-19). It is simpler than it looks, because over one time step everything is Gaussian.
+
+::: {#thm-l21-girsanov}
+## Girsanov's theorem between SDEs (page 18)
+On $[0,T]$ consider
+$$
+\begin{aligned}
+dX_t &= b_t(X_t)\,dt + \sigma_t(X_t)\,dW^P_t \quad\text{under } P,\\
+dX_t &= \tilde b_t(X_t)\,dt + \sigma_t(X_t)\,dW^Q_t \quad\text{under } Q,
+\end{aligned}
+$$ {#eq-l21-two-sdes}
+with the same diffusion coefficient and the same initial law. Assume the drift difference lies in the range of $\sigma$, i.e. there is a process $\theta$ with
+$$
+\sigma_t(X_t)\,\theta_t = \tilde b_t(X_t) - b_t(X_t),
+\qquad\text{e.g. } \theta_t = \sigma_t(X_t)^{-1}\big(\tilde b_t(X_t) - b_t(X_t)\big)\ \text{if $\sigma$ is invertible},
+$$ {#eq-l21-theta}
+and that a Novikov-type condition holds, for example $\mathbb{E}_P\exp\big(\tfrac12\int_0^T\|\theta_s\|^2ds\big)<\infty$. Then $Q\ll P$ on path space and
+$$
+\frac{dQ}{dP}(X_{0:T}) = \exp\left(\int_0^T \theta_s^\top dW^P_s - \frac12\int_0^T\|\theta_s\|^2\,ds\right).
+$$ {#eq-l21-girsanov-density}
+:::
+
+The Novikov condition makes the exponential in @eq-l21-girsanov-density have expectation one under $P$, so it is a probability density [@oksendal2003sde]. The same-diffusion assumption cannot be dropped: SDEs with different diffusion coefficients generally have mutually singular path measures (their quadratic variations differ), and their KL divergence is infinite. A control can therefore only enter through the drift.
+
+::: {.proof}
+*Heuristic derivation by time discretization.* Partition $[0,T]$ into steps of length $\Delta$ and write the Euler-Maruyama transitions. Given $X_k=x$, under $P$ the next state is Gaussian, $X_{k+1}\sim\mathcal{N}(x + b\Delta,\ \Sigma)$, and under $Q$, $X_{k+1}\sim\mathcal{N}(x + \tilde b\Delta,\ \Sigma)$, with the same covariance $\Sigma = \sigma\sigma^\top\Delta$ (here $b,\tilde b,\sigma$ are evaluated at $(t_k,x)$; assume $\sigma$ invertible for this computation). For two Gaussians with means $m_0, m_1$ and common covariance $\Sigma$, setting $d=m_1-m_0$ and $e = X_{k+1}-m_0$,
+$$
+\log\frac{\mathcal{N}(X_{k+1};m_1,\Sigma)}{\mathcal{N}(X_{k+1};m_0,\Sigma)}
+= -\tfrac12(e-d)^\top\Sigma^{-1}(e-d) + \tfrac12 e^\top\Sigma^{-1}e
+= d^\top\Sigma^{-1}e - \tfrac12 d^\top\Sigma^{-1}d .
+$$
+Under $P$, $e = \sigma\,\Delta W^P_k$ with $\Delta W^P_k\sim\mathcal{N}(0,\Delta I)$, and $d = (\tilde b - b)\Delta = \sigma\theta\Delta$. Therefore
+$$
+d^\top\Sigma^{-1}e = \theta^\top\sigma^\top(\sigma\sigma^\top)^{-1}\sigma\,\Delta W^P_k = \theta^\top\Delta W^P_k,
+\qquad
+\tfrac12 d^\top\Sigma^{-1}d = \tfrac12\|\theta\|^2\Delta .
+$$
+The initial laws are equal, so by the Markov property the log density ratio of the discretized paths is the sum of the one-step ratios:
+$$
+\log\frac{dQ}{dP} \approx \sum_k\Big(\theta_{t_k}^\top\Delta W^P_k - \tfrac12\|\theta_{t_k}\|^2\Delta\Big)
+\ \xrightarrow{\ \Delta\to0\ }\ \int_0^T\theta_s^\top dW^P_s - \frac12\int_0^T\|\theta_s\|^2ds .
+$$
+The sums converge to the Ito integral and the Riemann integral; the left-endpoint evaluation of $\theta$ in each step is exactly the Ito convention. A rigorous proof replaces this limit argument by the martingale characterization of Brownian motion [@oksendal2003sde].
+:::
+
+::: {#prp-l21-kl-sde}
+## KL divergence between SDEs (page 19)
+Under the assumptions of @thm-l21-girsanov, and if $\mathbb{E}_Q\int_0^T\|\theta_s\|^2ds<\infty$,
+$$
+\operatorname{KL}(Q\,\|\,P) = \frac12\,\mathbb{E}_Q\left[\int_0^T\|\theta_s\|^2\,ds\right].
+$$ {#eq-l21-kl-sde}
+:::
+
+::: {.proof}
+The KL divergence is $\mathbb{E}_Q[\log dQ/dP]$, but @eq-l21-girsanov-density is written with $W^P$, which is *not* a Brownian motion under $Q$. Compare the two SDEs in @eq-l21-two-sdes along the same path:
+$$
+b\,dt + \sigma\,dW^P_t = \tilde b\,dt + \sigma\,dW^Q_t
+\quad\Longrightarrow\quad
+\sigma\,dW^P_t = \sigma\,dW^Q_t + (\tilde b - b)\,dt = \sigma\big(dW^Q_t + \theta_t\,dt\big),
+$$
+so $dW^P_t = dW^Q_t + \theta_t\,dt$. (If $\sigma$ is not invertible, read this as $\theta^\top dW^P = \theta^\top dW^Q + \|\theta\|^2dt$ for $\theta$ in the row space of $\sigma$.) Substituting into the stochastic integral,
+$$
+\int_0^T\theta_s^\top dW^P_s = \int_0^T\theta_s^\top dW^Q_s + \int_0^T\|\theta_s\|^2ds ,
+$$
+hence
+$$
+\log\frac{dQ}{dP} = \int_0^T\theta_s^\top dW^Q_s + \int_0^T\|\theta_s\|^2ds - \frac12\int_0^T\|\theta_s\|^2ds
+= \int_0^T\theta_s^\top dW^Q_s + \frac12\int_0^T\|\theta_s\|^2ds .
+$$
+Under $Q$, $W^Q$ is a Brownian motion, and the condition $\mathbb{E}_Q\int\|\theta\|^2<\infty$ makes $\int\theta^\top dW^Q$ a square-integrable martingale with mean zero. Taking $\mathbb{E}_Q$ leaves @eq-l21-kl-sde.
+:::
+
+If the initial laws differ, the chain rule adds $\operatorname{KL}(Q_0\|P_0)$ to @eq-l21-kl-sde. The formula is the continuous-time limit of $\operatorname{KL}(\mathcal{N}(m_1,\Sigma)\|\mathcal{N}(m_0,\Sigma)) = \tfrac12 d^\top\Sigma^{-1}d$, summed over time steps: each step contributes $\tfrac12\|\theta\|^2\Delta$.
+
+## Alignment is stochastic optimal control {#sec-l21-soc}
+
+### The SOC objective (pages 15-17, 20)
+
+Apply @prp-l21-kl-sde with $P=\mathbb{P}^{\mathrm{base}}$ (drift $b_t$) and $Q=\mathbb{P}^{\mathrm{cont}}$ (drift $b_t+\sigma_t\alpha_t$), both started from the same initial law. The drift difference is $\sigma_t\alpha_t(X_t)$, so @eq-l21-theta holds with $\theta_t = \alpha_t(X_t)$ whether or not $\sigma_t$ is invertible; this is why the control was written as $\sigma_t\alpha_t$ (page 17: "normalize with respect to $\sigma_t$, then only $\alpha_t$ remains"). Hence
+$$
+\operatorname{KL}\big(\mathbb{P}^{\mathrm{cont}}\,\|\,\mathbb{P}^{\mathrm{base}}\big) = \mathbb{E}_{\mathbb{P}^{\mathrm{cont}}}\left[\int_0^1\frac12\|\alpha_t(X_t)\|^2\,dt\right].
+$$ {#eq-l21-kl-control}
+
+::: {#prp-l21-soc}
+## Reward alignment as SOC (pages 15-17, 20)
+Under the assumptions of @prp-l21-kl-decomp and @prp-l21-kl-sde, for controls $\alpha$ in the class for which they hold,
+$$
+\operatorname{KL}\big(\mathbb{P}^{\mathrm{cont}}\,\|\,\mathbb{P}^\star\big)
+= \mathbb{E}_{\mathbb{P}^{\mathrm{cont}}}\left[\int_0^1\frac12\|\alpha_t(X_t)\|^2dt + g(X_1)\right] + \log Z .
+$$ {#eq-l21-soc-identity}
+Therefore minimizing the KL divergence to the tilted target is the stochastic optimal control problem
+$$
+\alpha^\star = \operatorname*{arg\,min}_{\alpha}\ \mathbb{E}\left[\int_0^1\frac12\|\alpha_t(X_t)\|^2dt + g(X_1)\right]
+\quad\text{s.t.}\quad dX_t = \big[b_t(X_t)+\sigma_t\alpha_t(X_t)\big]dt + \sigma_t\,dW_t .
+$$ {#eq-l21-soc}
+:::
+
+::: {.proof}
+Substitute @eq-l21-kl-control into @eq-l21-kl-decomp.
+:::
+
+Compare with the general problem @eq-l21-cost on page 6: the terminal cost is $\phi = g$ and the running cost is $R(t,x,\alpha) = \tfrac12\|\alpha\|^2$, the rocket's fuel. Going back to page 8, this is the same running cost as in OT and the Schrodinger bridge, with their terminal constraint replaced by a terminal cost $g$.
+
+### The optimal control samples the tilted target (pages 20-21)
+
+Pages 20-21 close the loop (the dashed arrow on the slides): solve @eq-l21-soc for $\alpha^\star$, plug it into the controlled SDE,
+$$
+dX_t = \big[b_t(X_t)+\sigma_t\alpha^\star_t(X_t)\big]dt + \sigma_t\,dW_t ,
+$$ {#eq-l21-optimal-sde}
+and simulate; the paths follow $\mathbb{P}^\star$, so $X_1\sim p^\star$. The objective looks simple, an L2 cost plus a terminal term, but the expectation is under the controlled measure, which depends on $\alpha$. That is what makes it hard.
+
+::: {#rem-l21-initial-law}
+## When does the optimal control reach exactly $p^\star$? (addition, not in the lecture)
+The KL identity @eq-l21-soc-identity assumes that $\mathbb{P}^{\mathrm{cont}}$ and $\mathbb{P}^{\mathrm{base}}$ have the same initial law $\mu$. A control cannot change the law of $X_0$. Define
+$$
+h_t(x) = \mathbb{E}_{\mathbb{P}^{\mathrm{base}}}\big[e^{-g(X_1)}\,\big|\,X_t = x\big].
+$$ {#eq-l21-h}
+Under $\mathbb{P}^\star$, the law of $X_0$ is $\mu(x)h_0(x)/Z$, which differs from $\mu$ unless $h_0$ is constant on the support of $\mu$. Then $\mathbb{P}^\star$ is not reachable by any control, and the minimizer of @eq-l21-soc produces the terminal law $\int\mu(x_0)\,p^{\mathrm{base}}(x_1\mid x_0)\,e^{-g(x_1)}/h_0(x_0)\,dx_0$, which in general is *not* $p^\star$. The problem disappears if $X_0$ is a fixed point, as in path-integral samplers, or if $X_1$ is independent of $X_0$ under the base process, so that $h_0$ is constant. Diffusion and flow models started from noise satisfy neither: for a deterministic flow, $X_1$ is a function of $X_0$. This initial value function bias is why Adjoint Matching [@domingoenrich2025adjoint] fine-tunes with a memoryless noise schedule, which makes $X_0$ and $X_1$ independent under the base process.
+:::
+
+## How to solve SOC, method 1: certainty equivalence {#sec-l21-certainty}
+
+Page 22 considers a linear-quadratic SOC problem with a target terminal point $x_T$ (a fixed vector, "predetermined terminal"):
+$$
+\min_{u}\ \mathbb{E}\left[\int_0^T\frac12\|u_t\|_2^2\,dt + \frac{\gamma}{2}\|x^u_T - x_T\|_2^2\right]
+\quad\text{s.t.}\quad dx^u_t = (f_t x^u_t + g_t u_t)\,dt + g_t\,dw_t,\quad x^u_0 = x_0 .
+$$ {#eq-l21-lq-soc}
+
+::: {#prp-l21-certainty}
+## Certainty equivalence (page 22)
+For linear dynamics with additive noise (independent of state and control) and quadratic cost, the optimal feedback control $u^\star(t,x)$ of the stochastic problem @eq-l21-lq-soc coincides with that of the deterministic problem obtained by deleting the noise term $g_t\,dw_t$ and the expectation.
+:::
+
+The proof uses the HJB equation (@sec-l21-lq-proof). In words: with linear dynamics, solving with or without the expectation gives the same answer. The equality is between feedback laws $x\mapsto u^\star(t,x)$; the realized controls differ because noise moves the state, so the deterministic solution must be applied in feedback form, not as an open-loop signal precomputed from $x_0$. The optimal costs also differ, by a state-independent term. In alignment, $b_t(x)$ is a neural network and not linear in $x$, so the property does not apply, and the deck's conclusion "we focus on solving the (deterministic) optimal control problem instead of solving SOC" should be read with that in mind.
+
+SOC is hard outside special cases; an exact solution needs the stochastic HJB equation, which is closely tied to RL. In practice, optimal control for reward tilting is therefore mostly applied to flow models. A flow model samples by integrating an ODE, so there is no noise and no expectation; the problem is deterministic (left branch of @fig-l21-taxonomy), and the simplest tool is Pontryagin's principle.
+
+## Pontryagin's minimum principle {#sec-l21-pmp}
+
+### Statement (pages 23-24)
+
+Page 23 sets up a deterministic problem. Given $x(0)$, a control $u(t)$ produces a trajectory
+$$
+\dot x(t) = f\big(x(t),u(t)\big),\qquad 0\le t\le T,
+$$ {#eq-l21-ode}
+where $f$ is the overall drift, already modified by $u$. Let $u^\star$ minimize
+$$
+J(u) = h\big(x(T)\big) + \int_0^T g\big(x(\tau),u(\tau)\big)\,d\tau ,
+$$ {#eq-l21-det-cost}
+with terminal cost $h$ and running ("intermediate") cost $g$; here $g$ is a running cost, not the energy of @sec-l21-tilted. Define the **Hamiltonian**
+$$
+H(x,u,p) := g(x,u) + p^\top f(x,u),
+$$ {#eq-l21-hamiltonian}
+a scalar, since $p$ has the dimension of $f$. The vector $p(t)$ is the **adjoint state** or **costate**, the Lagrange multiplier of the dynamics constraint.
+
+::: {#thm-l21-pmp}
+## Pontryagin's minimum principle (page 24)
+Assume $f$, $g$, $h$ are continuously differentiable in $x$ and $T$ is fixed. If $u^\star$ is optimal with trajectory $x^\star$, then there exists an absolutely continuous $p:[0,T]\to\mathbb{R}^d$ such that
+
+1. (costate dynamics) $\dot p(t) = -\nabla_x H\big(x^\star(t),u^\star(t),p(t)\big)$;
+2. (transversality / terminal condition) $p(T) = \nabla h\big(x^\star(T)\big)$;
+3. (minimum condition) $u^\star(t) \in \operatorname*{arg\,min}_{u\in\mathcal{U}} H\big(x^\star(t),u,p(t)\big)$ for almost every $t$;
+4. (conservation) if $f$ and $g$ do not depend explicitly on $t$, then $H\big(x^\star(t),u^\star(t),p(t)\big)$ is constant on $[0,T]$.
+
+Together with the state equation, which is $\dot x^\star = \nabla_p H(x^\star,u^\star,p)$ (the "side note" on page 24, true by definition of $H$), and $x^\star(0)=x(0)$, these form a two-point boundary value problem.
+:::
+
+The slides "often weaken" condition (3) to $\partial H/\partial u = 0$, which is valid when the minimum is interior and $H$ is differentiable in $u$; with constraints or non-convex $H$ the minimum condition is stronger. Page 7 says "minimum principle" and pages 23-24 say "maximum principle"; they are the same theorem. Pontryagin's original form [@pontryagin1962mathematical] maximizes $\tilde H = p^\top f - g$, and with @eq-l21-hamiltonian condition (3) becomes a minimization, as on the slide.
+
+In practice one first solves (3) for the control as a function of $(x,p)$, and is left with two coupled ODEs: the dynamics forward in time and the adjoint dynamics backward.
+
+### Derivation via a Lagrange multiplier (variational sketch)
+
+Page 24 outlines a derivation from HJB (done in @sec-l21-pmp-from-hjb). The first-variation argument is more elementary and gives the stationarity form of (3). Adjoin the dynamics with a multiplier $p(t)$:
+$$
+\tilde J = h\big(x(T)\big) + \int_0^T\Big[g(x,u) + p^\top\big(f(x,u) - \dot x\big)\Big]dt .
+$$
+For any admissible pair $(x,u)$ the bracket $f-\dot x$ vanishes, so $\tilde J = J$ for every $p$. Integrate $-\int p^\top\dot x\,dt$ by parts:
+$$
+\tilde J = h\big(x(T)\big) - p(T)^\top x(T) + p(0)^\top x(0) + \int_0^T\Big[H(x,u,p) + \dot p^\top x\Big]dt .
+$$
+Perturb $u\to u+\delta u$; the trajectory changes by $\delta x$ with $\delta x(0)=0$ (the initial state is fixed). To first order,
+$$
+\delta\tilde J = \Big(\nabla h\big(x(T)\big) - p(T)\Big)^\top\delta x(T) + \int_0^T\Big[\big(\nabla_x H + \dot p\big)^\top\delta x + \big(\nabla_u H\big)^\top\delta u\Big]dt .
+$$
+The variation $\delta x$ is a complicated functional of $\delta u$. We are free to choose $p$, so we choose it to kill every term containing $\delta x$: $\dot p = -\nabla_x H$ (condition 1) and $p(T) = \nabla h(x(T))$ (condition 2). Then $\delta J = \delta\tilde J = \int_0^T(\nabla_u H)^\top\delta u\,dt$, and since this must vanish for all $\delta u$ at an unconstrained optimum, $\nabla_u H = 0$ along the optimal trajectory, which is the weak form of (3). The full minimum condition requires "needle" variations (changing $u$ on a short interval by a large amount) [@pontryagin1962mathematical].
+
+The adjoint is the sensitivity of the cost to the state: perturbing the state at time $t$ by $\delta x$ changes the cost by $p(t)^\top\delta x$ to first order. @sec-l21-pmp-from-hjb shows $p(t) = \nabla_x V(t,x^\star(t))$.
+
+For condition (4), along the optimal trajectory, with no explicit time dependence,
+$$
+\frac{d}{dt}H = \nabla_x H^\top\dot x + \nabla_p H^\top\dot p + \nabla_u H^\top\dot u
+= \nabla_x H^\top\nabla_p H - \nabla_p H^\top\nabla_x H + 0 = 0,
+$$
+where we used $\dot x = \nabla_p H$, $\dot p = -\nabla_x H$ and $\nabla_u H = 0$. (When $u^\star$ is not differentiable in time or sits on a constraint boundary, the same conclusion follows from an envelope argument applied to $\min_u H$.)
+
+The equations $\dot x = \nabla_p H$, $\dot p = -\nabla_x H$ are Hamilton's equations of classical mechanics, and condition (4) is conservation of energy. To see this, take $\dot x = u$ and running cost equal to the Lagrangian $L = \tfrac m2\|u\|^2 - U(x)$. With the minimum convention, $H = L + p^\top u$ is minimized at $u = -p/m$, so the costate is minus the momentum and $\min_u H$ is minus the energy $\tfrac{\|p\|^2}{2m} + U$; with Pontryagin's maximum convention (a Legendre transform) $p = mu$ and the maximized Hamiltonian is the energy itself. Either way the conditions give Newton's law $m\ddot x = -\nabla U$. Nature does not minimize energy, though: the action $\int L\,dt$ is stationary along physical trajectories, and the energy is conserved.
+
+### The catch: forward-backward ODEs, one seed at a time (page 24 discussion)
+
+For a flow model $f$ and $g$ are explicit, so conditions (1)-(3) can be solved in principle. But the system is coupled forward-backward: the state ODE runs forward from $x(0)$, and the adjoint ODE runs backward from $p(T) = \nabla h(x(T))$, which depends on where the forward pass ended. Solving the adjoint ODE backward is backpropagation through the ODE (the adjoint method of neural ODEs). And although the trajectory is deterministic, the initial condition is random noise, while the PMP solution is for one initial point. Reward tilting has to work for every seed, so the forward-backward solve would be repeated per seed. Adjoint Matching [@domingoenrich2025adjoint] and related methods, later in Part 10, avoid this by regressing a network onto adjoint states.
+
+## Application: RF-Inversion {#sec-l21-rf-inversion}
+
+### The problem (page 25)
+
+![Stroke-to-image generation on LSUN bedroom and church stroke paintings: RF-Inversion ("Ours") against SDEdit, DDIM inversion, null-text inversion (NTI) and NTI+P2P. Look at realism of the output versus faithfulness to the input layout and colors. Deck page 25 shows the Input, SDEdit, DDIM Inversion and Ours columns. Reproduced from the Stroke2Image figure of [@rout2025rfinversion].](figures/lec21/hemmo0208-slides-rf-inversion-results.png){#fig-l21-rf-results width=90%}
+
+RF-Inversion [@rout2025rfinversion] is one of the early papers applying optimal control to flow models; its first author came from aerospace engineering. The task is to invert a possibly out-of-distribution image $y_0$ into noise with a pretrained rectified-flow model and regenerate from that noise for editing, with $t=0$ the image and $t=1$ noise. The model's own inversion ODE $dY_t = u_t(Y_t)\,dt$ from $Y_0=y_0$ preserves the image, but for out-of-distribution inputs it ends at "not-so-Gaussian" noise, which hurts editing (@fig-l21-rf-results). Suppose we want the inversion to end at a given Gaussian sample $y_1$.
+
+The optimal control subproblem on page 25 is: find a control $c$ minimizing
+$$
+\int_0^1\frac12\big\|c(Z_t,t)\big\|_2^2\,dt + \frac{\lambda}{2}\|Z_1 - y_1\|_2^2,
+\qquad dZ_t = c(Z_t,t)\,dt,\quad Z_0 = y_0 .
+$$ {#eq-l21-rf-problem}
+There is no base drift; the control is the whole velocity. This is the deterministic linear-quadratic problem of page 22 with $f_t=0$, $g_t=1$, $\gamma=\lambda$, and a terminal-cost version of the OT problem of page 8.
+
+### PMP solution (page 26)
+
+We apply @thm-l21-pmp with state $z$, control $c$, running cost $\tfrac12\|c\|^2$, dynamics $f=c$, and terminal cost $h(z) = \tfrac\lambda2\|z-y_1\|^2$.
+
+*Step 1: Hamiltonian.*
+$$
+H(z,p,c) = \frac12\|c\|^2 + p^\top c .
+$$ {#eq-l21-rf-H}
+
+*Step 2: minimum condition (PMP-3).* $H$ is strictly convex in $c$ with $\nabla_c H = c + p$, so the unique minimizer is
+$$
+c^\star_t = -p_t,\qquad H(z,p,c^\star) = \frac12\|p\|^2 - \|p\|^2 = -\frac12\|p\|^2 .
+$$ {#eq-l21-rf-cstar}
+
+*Step 3: costate dynamics (PMP-1).* $H$ does not depend on $z$, so
+$$
+\frac{dp_t}{dt} = -\nabla_z H = 0 \quad\Longrightarrow\quad p_t \equiv p\ \text{(a constant vector)}.
+$$ {#eq-l21-rf-pdot}
+
+*Step 4: state dynamics.* $\dfrac{dz_t}{dt} = \nabla_p H(z,p,c^\star) = c^\star_t = -p$, with $z_0 = y_0$. (Differentiating the minimized Hamiltonian $-\tfrac12\|p\|^2$ in $p$ gives the same $-p$, by the envelope theorem.)
+
+*Step 5: transversality (PMP-2).*
+$$
+p_1 = \nabla_z\Big(\frac\lambda2\|z_1-y_1\|^2\Big) = \lambda(z_1 - y_1).
+$$ {#eq-l21-rf-transversality}
+
+*Step 6: solve the boundary value problem in feedback form.* Since $p$ is constant, integrating the state equation from an arbitrary $t$ to $1$ gives $z_1 = z_t - (1-t)p$. Substituting into @eq-l21-rf-transversality,
+$$
+p = \lambda\big(z_t - (1-t)p - y_1\big)
+\quad\Longrightarrow\quad
+\big(1 + \lambda(1-t)\big)p = \lambda(z_t - y_1)
+\quad\Longrightarrow\quad
+p = \frac{z_t - y_1}{\lambda^{-1} + (1-t)} .
+$$
+The optimal control, written as a feedback law in the current state, is
+$$
+c^\star(z_t,t) = -p = \frac{y_1 - z_t}{\lambda^{-1} + 1 - t}.
+$$ {#eq-l21-rf-feedback}
+
+*Step 7: hard constraint.* As $\lambda\to\infty$ (the terminal penalty becomes the constraint $z_1 = y_1$),
+$$
+c^\star(z_t,t) = \frac{y_1 - z_t}{1-t}.
+$$ {#eq-l21-rf-controller}
+Along the optimal path $z_t = (1-t)y_0 + t y_1$ (a straight line at constant speed, the OT geodesic), and indeed $(y_1 - z_t)/(1-t) = y_1 - y_0$. This is the conditional velocity of rectified flow, $u_t(z_t\mid y_1) = y_1 - y_0$ with $y_0 = (z_t - t y_1)/(1-t)$, which is how page 26 concludes. Here PMP's necessary condition is also sufficient, because @eq-l21-rf-problem is convex (quadratic cost, linear dynamics).
+
+For finite $\lambda$ the optimal path has constant velocity $v = -p$ with $p = (y_0-y_1)/(\lambda^{-1}+1)$ at $t=0$, and the total cost is $\tfrac12\|y_0-y_1\|^2/(1+\lambda^{-1})$, which increases to the OT cost $\tfrac12\|y_0-y_1\|^2$ as $\lambda\to\infty$.
+
+### The controlled inversion ODE (page 25)
+
+For finite $\lambda$ the pure controller @eq-l21-rf-feedback hits the endpoint only softly. With $y_0 = 0$, $y_1 = 1$, the straight-line path runs at constant velocity $c^\star = y_1/(1+\lambda^{-1})$, so the endpoint $z_1 = c^\star$ undershoots the hard target $z_1 = y_1$ by $O(1/\lambda)$:
+
+| $\lambda$ | $1$ | $10$ | $100$ | $\infty$ |
+|---|---|---|---|---|
+| endpoint $z_1$ | $0.500$ | $0.909$ | $0.990$ | $1.000$ |
+
+The optimal controller ignores the image and drives any state to $y_1$ in a straight line, while the base drift preserves the image with no guarantee about the endpoint. RF-Inversion combines the two:
+$$
+dY_t = \Big[u_t(Y_t) + \gamma\big(u_t(Y_t\mid y_1) - u_t(Y_t)\big)\Big]dt,\qquad Y_0 = y_0,\quad \gamma\in[0,1],
+$$ {#eq-l21-rf-combined}
+where $u_t(Y_t)$ is the pretrained (unconditional) velocity and $u_t(Y_t\mid y_1) = (y_1 - Y_t)/(1-t)$ is @eq-l21-rf-controller. $\gamma=0$ is plain inversion and $\gamma=1$ the pure optimal controller. The formulation is interesting, but the last step is "a little bit weird" (as was said in class): @eq-l21-rf-combined interpolates two drifts by design rather than solving @eq-l21-rf-problem.
+
+Two corrections to page 26, both noticed in class: eq. (25) is missing the minus sign of $\dot p = -\nabla_z H$ (harmless here since $\nabla_z H = 0$), and "substituting $z_1$ in (27)" should refer to (28), the transversality condition. With these, every result on the page agrees with the derivation above.
+
+## The Hamilton-Jacobi-Bellman equation {#sec-l21-hjb}
+
+PMP characterizes an optimal trajectory from one initial state; HJB characterizes the optimal cost from every state at every time, and gives the optimal control as a feedback law. In class, pages 29-30 (the result) came before pages 27-28 (the derivation), and the lecture ended as page 28 began ("we'll revisit next time"). The derivations below go beyond what was covered.
+
+### Principle of optimality and the value function (page 27)
+
+![Bellman's principle of optimality (deck page 27). If the solid curve is optimal from $x$ at time $t$, its tail from $x_m = x(t_m)$ must coincide with the optimal trajectory starting from $x_m$ at time $t_m$ (dashed); otherwise splicing in the dashed tail would lower the total cost.](figures/lec21/hemmo0208-slides-hjb-principle.png){#fig-l21-hjb-principle width=80%}
+
+Consider the cost-to-go from state $x$ at time $t$,
+$$
+J_{t,x}(u) = \Phi\big(x(T)\big) + \int_t^T R\big(\tau,x(\tau),u(\tau)\big)\,d\tau,\qquad x(t)=x,
+$$ {#eq-l21-cost-to-go}
+and define the **value function** as its minimum (in red on the slide),
+$$
+V(t,x) = \min_u J_{t,x}(u),\qquad V(T,x) = \Phi(x).
+$$ {#eq-l21-value}
+The terminal condition $V(T,x)=\Phi(x)$ is not on the slides but is needed for the HJB equation to be well posed.
+
+The "core idea" on page 27 is Bellman's **principle of optimality** [@bellman1957dynamic]. The slide's one-line version ("control for minimum cost at $[0,t]$ = control for minimum cost at $[0,s]$") is garbled. The statement is that a tail of an optimal trajectory is optimal for the tail problem (@fig-l21-hjb-principle): if $u^\star$ is optimal on $[t,T]$ from $x$, its restriction to $[t_m,T]$ is optimal from $x(t_m)$, since otherwise splicing in a cheaper tail would beat $u^\star$.
+
+So if the value function is known from time $t+dt$ on, the only decision left is the control on $[t,t+dt]$, trading the running cost there against the value at the state reached. This is the dynamic programming recursion of page 27:
+$$
+V(t,x) = \min_{u}\left\{\int_t^{t+dt}R\,d\tau + V\big(t+dt,\ x(t+dt)\big)\right\}.
+$$ {#eq-l21-dp}
+
+### Deterministic HJB (page 28)
+
+Take the dynamics $\dot x = f(t,x,u)$ and assume $V$ is continuously differentiable. For a short step $dt$ with (approximately) constant control $u$ on $[t,t+dt]$:
+
+1. $dt\to0$: $\int_t^{t+dt}R\,d\tau = R(t,x,u)\,dt + o(dt)$ and $x(t+dt) = x + f(t,x,u)\,dt + o(dt)$, so
+$$
+V(t,x) = \min_u\Big\{R(t,x,u)\,dt + V\big(t+dt,\ x + f(t,x,u)\,dt\big)\Big\} + o(dt).
+$$
+2. First-order Taylor expansion:
+$$
+V\big(t+dt,\ x+f\,dt\big) = V(t,x) + \frac{\partial V}{\partial t}(t,x)\,dt + \nabla_x V(t,x)\cdot f(t,x,u)\,dt + o(dt).
+$$
+3. Substitute. $V(t,x)$ and $\partial_t V\,dt$ do not depend on $u$ and come out of the minimum; $V(t,x)$ cancels on both sides:
+$$
+0 = \frac{\partial V}{\partial t}\,dt + \min_u\Big\{R(t,x,u) + \nabla_x V\cdot f(t,x,u)\Big\}dt + o(dt).
+$$
+4. Divide by $dt$ and let $dt\to0$:
+$$
+\frac{\partial V}{\partial t}(t,x) + \min_u\Big\{R(t,x,u) + \nabla_x V(t,x)\cdot f(t,x,u)\Big\} = 0,\qquad V(T,x) = \Phi(x).
+$$ {#eq-l21-hjb-det}
+
+This is the boxed equation on page 28, a first-order nonlinear PDE solved backward in time from the terminal condition. The expression inside the minimum is the Hamiltonian @eq-l21-hamiltonian with $p = \nabla_x V$, so $\partial_t V + \min_u H(x,u,\nabla_x V) = 0$: the Hamilton-Jacobi equation of mechanics with a minimization added.
+
+Value functions often have kinks, so differentiability can fail; the rigorous theory uses viscosity solutions [@fleming1975control]. The smooth case is enough here.
+
+The sense in which HJB is sufficient is a verification argument. Suppose $W$ is a $C^1$ solution of @eq-l21-hjb-det and $u^\star(t,x)$ attains the minimum. For *any* control $u$ with trajectory $x(\cdot)$ from $x(t)=x$, the HJB equation implies $\partial_t W + \nabla W\cdot f(x,u) \ge -R(x,u)$, i.e.
+$$
+\frac{d}{d\tau}W\big(\tau,x(\tau)\big) \ge -R\big(\tau,x(\tau),u(\tau)\big).
+$$
+Integrating from $t$ to $T$ and using $W(T,\cdot) = \Phi$ gives $J_{t,x}(u) \ge W(t,x)$, with equality for $u^\star$. Hence $W = V$ and $u^\star$ is optimal. A PMP solution, in contrast, may be a local optimum or a saddle.
+
+### Optimal control is the negative value gradient (page 29)
+
+Once $V$ is known, the optimal control at $(t,x)$ is the minimizer inside @eq-l21-hjb-det. Page 29 takes the case the slide calls "additive dynamics and quadratic cost", $f = f_0(t,x) + u$ and $R = R_0(t,x) + \tfrac12\|u\|^2$:
+$$
+u^\star = \operatorname*{arg\,min}_u\Big\{R_0 + \frac12\|u\|^2 + \nabla_x V\cdot(f_0 + u)\Big\}.
+$$
+The objective is strictly convex in $u$ with gradient $u + \nabla_x V$, so
+$$
+u^\star(t,x) = -\nabla_x V(t,x).
+$$ {#eq-l21-ustar}
+The slide's caption says "the optimal control is the gradient of the value function", but the boxed formula has the correct minus sign: the control points downhill in the cost-to-go. More generally, for control-affine dynamics $f = f_0 + G(t,x)\,u$ the same computation gives $u^\star = -G^\top\nabla_x V$. Substituting back, the HJB equation becomes the closed nonlinear PDE
+$$
+\frac{\partial V}{\partial t} + R_0 + \nabla_x V\cdot f_0 - \frac12\big\|G^\top\nabla_x V\big\|^2 = 0,\qquad V(T,\cdot)=\Phi .
+$$ {#eq-l21-hjb-closed}
+
+The control is now explicit, but solving this PDE in high dimension is still hard. The methods at the end of the course (reward-weighted regression, reward score matching, DiffusionNFT [@zheng2026diffusionnft]) are all ways of approximating $\nabla V$, and $V$ returns as the value function of RL in the next lecture.
+
+### Stochastic HJB (page 30)
+
+Page 30 (marked "optional") states the stochastic version for $dx = f(t,x,u)\,dt + \sigma(t,x)\,dW_t$ with
+$$
+V(t,x) = \inf_u J(u) = \inf_u\mathbb{E}\left[\Phi\big(x(T)\big) + \int_t^T R\big(\tau,x(\tau),u(\tau)\big)\,d\tau\ \Big|\ x(t)=x\right].
+$$ {#eq-l21-value-stoch}
+This is the cost $J$ of page 6 minimized over $u$, a function of the starting point and time only. The result is
+$$
+-\frac{\partial V}{\partial t} = \min_{u\in\mathcal{U}}\Big\{R(t,x,u) + \nabla_x V\cdot f(t,x,u) + \frac12\operatorname{tr}\big(\sigma(t,x)\sigma(t,x)^\top D_x^2V\big)\Big\},\qquad V(T,x) = \Phi(x).
+$$ {#eq-l21-hjb-stoch}
+
+*Derivation (completed beyond the lecture).* The dynamic programming principle now reads $V(t,x) = \inf_u\mathbb{E}\big[\int_t^{t+dt}R\,d\tau + V(t+dt,x(t+dt))\big]$. The only change from the deterministic case is the expansion of $V(t+dt,x(t+dt))$. By Ito's lemma, for $V\in C^{1,2}$,
+$$
+dV(t,x_t) = \Big(\partial_t V + \nabla_x V\cdot f + \frac12\operatorname{tr}\big(\sigma\sigma^\top D_x^2 V\big)\Big)dt + \nabla_x V^\top\sigma\,dW_t .
+$$
+The second-order term appears because $dW\,dW^\top = I\,dt$ is of order $dt$, not $dt^2$: in a Taylor expansion, $\tfrac12\,dx^\top D^2V\,dx$ contributes $\tfrac12\operatorname{tr}(\sigma\sigma^\top D^2V)\,dt$. The $dW$ term has zero conditional expectation. Substituting, cancelling $V(t,x)$, dividing by $dt$ and letting $dt\to0$ gives @eq-l21-hjb-stoch. If $\sigma\equiv0$, the trace term vanishes and @eq-l21-hjb-det is recovered. Verification carries over with Dynkin's formula in place of the chain rule. Since $\sigma$ does not depend on $u$, the trace term leaves the minimum, so page 30's boxed $u^\star = -\nabla_x V$ holds for $f = f_0 + u$, $R = R_0 + \tfrac12\|u\|^2$, although $V$ itself differs because of the diffusion term.
+
+### Certainty equivalence, proved {#sec-l21-lq-proof}
+
+We can now prove @prp-l21-certainty. Write the problem @eq-l21-lq-soc in the slightly more general form $dx = (F_t x + G_t u)\,dt + \Sigma_t\,dw$, $R = \tfrac12\|u\|^2$, $\Phi(x) = \tfrac\gamma2\|x - x_T\|^2$. Try the quadratic ansatz
+$$
+V(t,x) = \frac12 x^\top P_t x + q_t^\top x + c_t .
+$$
+Then $\nabla_x V = P_t x + q_t$, $D_x^2 V = P_t$, and the optimal control is $u^\star = -G_t^\top(P_t x + q_t)$. The stochastic HJB equation @eq-l21-hjb-stoch becomes
+$$
+\frac12 x^\top\dot P_t x + \dot q_t^\top x + \dot c_t + (P_t x + q_t)^\top F_t x - \frac12\big\|G_t^\top(P_t x + q_t)\big\|^2 + \frac12\operatorname{tr}\big(\Sigma_t\Sigma_t^\top P_t\big) = 0 .
+$$
+Matching the terms quadratic, linear and constant in $x$ gives a Riccati ODE for $P_t$, a linear ODE for $q_t$, and an ODE for $c_t$, with terminal conditions $P_T = \gamma I$, $q_T = -\gamma x_T$, $c_T = \tfrac\gamma2\|x_T\|^2$. The noise enters only through $\tfrac12\operatorname{tr}(\Sigma_t\Sigma_t^\top P_t)$, which does not depend on $x$ and so appears only in the equation for $c_t$. The equations for $P_t$, $q_t$, and hence $u^\star = -G_t^\top(P_t x + q_t)$, are the same with and without noise; the noise only adds $\tfrac12\int_t^T\operatorname{tr}(\Sigma_s\Sigma_s^\top P_s)\,ds$ to the cost. The proof also shows why the property fails for nonlinear dynamics or non-quadratic costs: $D_x^2V$ then depends on $x$, and so does the trace term, which changes the minimizer.
+
+### PMP from HJB (outline on page 24) {#sec-l21-pmp-from-hjb}
+
+Page 24 says the PMP conditions follow "as properties of $u$ when $u$ is an HJB solution". Assume $V\in C^2$, deterministic setting, and define the costate along the optimal trajectory as
+$$
+p(t) := \nabla_x V\big(t,x^\star(t)\big).
+$$ {#eq-l21-p-is-gradV}
+* (2) follows from $V(T,\cdot) = h$: $p(T) = \nabla h(x^\star(T))$.
+* (3) is the minimization inside the HJB equation, evaluated with $\nabla_x V = p$.
+* (1): HJB holds identically in $x$: $\partial_t V(t,x) + H\big(x,u^\star(t,x),\nabla_x V(t,x)\big) = 0$. Differentiate in $x$. The derivative through $u^\star$ vanishes by optimality (envelope theorem), and $\nabla_p H = f$, so
+$$
+\nabla_x\partial_t V + \nabla_x H + D_x^2V\,f = 0 .
+$$
+On the other hand, by the chain rule along $\dot x^\star = f$,
+$\dot p = \nabla_x\partial_t V + D_x^2V\,f$. Comparing the two, $\dot p = -\nabla_x H$.
+* (4): along the trajectory, $H = -\partial_t V$. For a time-invariant problem, differentiating the HJB equation in $t$ (again using the envelope theorem and $\nabla_p H = f$) gives $\partial_t^2 V + f\cdot\nabla_x\partial_t V = 0$, which is exactly $\tfrac{d}{dt}\,\partial_t V\big(t,x^\star(t)\big) = 0$; hence $H$ is constant.
+
+The adjoint state is thus the value gradient along the optimal trajectory: PMP tracks $\nabla V$ along one trajectory by an ODE, HJB computes $V$ everywhere by a PDE.
+
+### Back to alignment: the optimal control as a value gradient (addition, not in the lecture) {#sec-l21-htransform}
+
+Now apply HJB to the alignment problem @eq-l21-soc. The dynamics are $f = b_t(x) + \sigma_t\alpha$ (control-affine with $G = \sigma_t$), the running cost is $\tfrac12\|\alpha\|^2$, and the terminal cost is $g$. By the computation of page 29 with $G = \sigma_t$,
+$$
+\alpha^\star_t(x) = -\sigma_t^\top\nabla_x V(t,x),
+$$
+and @eq-l21-hjb-stoch becomes
+$$
+\partial_t V + b_t\cdot\nabla V - \frac12\big\|\sigma_t^\top\nabla V\big\|^2 + \frac12\operatorname{tr}\big(\sigma_t\sigma_t^\top D^2V\big) = 0,\qquad V(1,x) = g(x).
+$$
+The Hopf-Cole transform $V = -\log h$ makes it linear. Using $\nabla V = -\nabla h/h$, $D^2V = -D^2h/h + \nabla h\nabla h^\top/h^2$ and $\partial_t V = -\partial_t h/h$, the term $\tfrac12\operatorname{tr}(\sigma\sigma^\top\nabla h\nabla h^\top)/h^2 = \tfrac12\|\sigma^\top\nabla h\|^2/h^2$ cancels the quadratic term exactly, leaving
+$$
+\partial_t h + b_t\cdot\nabla h + \frac12\operatorname{tr}\big(\sigma_t\sigma_t^\top D^2h\big) = 0,\qquad h(1,x) = e^{-g(x)} .
+$$
+This is the backward Kolmogorov equation of the base SDE, whose solution (Feynman-Kac) is $h_t(x) = \mathbb{E}_{\mathbb{P}^{\mathrm{base}}}[e^{-g(X_1)}\mid X_t = x]$, the function @eq-l21-h of @rem-l21-initial-law. Therefore
+$$
+V(t,x) = -\log\mathbb{E}_{\mathbb{P}^{\mathrm{base}}}\big[e^{-g(X_1)}\,\big|\,X_t = x\big],
+\qquad
+\alpha^\star_t(x) = \sigma_t^\top\nabla_x\log h_t(x).
+$$ {#eq-l21-htransform}
+The controlled SDE is the **Doob h-transform** of the base process: reweighting it by $e^{-g(X_1)}$ adds the drift $\sigma_t\sigma_t^\top\nabla\log h_t$. For a fixed start $x_0$, $V(0,x_0) = -\log h_0(x_0) = -\log Z$, the minimum value in @prp-l21-kl-decomp. The later regression-view methods approximate this log-expected-exponentiated reward gradient without solving a PDE.
+
+As a worked example, take $d=1$, $b\equiv0$, $\sigma\equiv1$, $X_0 = 0$, so the base process is Brownian motion and $p^{\mathrm{base}} = \mathcal{N}(0,1)$; take $g(x) = (x-m)^2/(2s^2)$. Since $X_1\mid X_t = x\sim\mathcal{N}(x,1-t)$ under the base process, a Gaussian integral gives
+$$
+h_t(x) = \sqrt{\frac{s^2}{s^2+1-t}}\exp\left(-\frac{(x-m)^2}{2(s^2+1-t)}\right),
+\qquad
+\alpha^\star_t(x) = \frac{m - x}{s^2 + 1 - t}.
+$$ {#eq-l21-gauss-control}
+The target is $p^\star\propto\mathcal{N}(0,1)\,e^{-g} = \mathcal{N}\big(m/(1+s^2),\ s^2/(1+s^2)\big)$. @fig-l21-gaussian shows a simulation with $m=2$, $s=0.5$: the controlled endpoints match $p^\star$ (simulated mean 1.60 and variance 0.199, versus 1.6 and 0.2), and the Monte Carlo estimate of the cost $\mathbb{E}[\int\tfrac12\alpha^2dt + g(X_1)]$ is 2.402, versus $V(0,0) = -\log Z = 2.405$. Scaling the control by 0.8 or 1.2 increases the cost to about 2.46-2.47, as it should. The feedback law also beats any open-loop drift: doing nothing costs $J(0)=\mathbb{E}[g(X_1)]=(1+m^2)/(2s^2)=10$, and even the best constant drift $a=m/(1+s^2)=1.6$ costs $3.60$, against $J(\alpha^\star)=2.405$. Feedback beats any fixed push because it corrects for the noise already seen, the sense in which the deterministic law of @prp-l21-certainty must be applied in feedback form.
+
+![Optimal control of Brownian motion toward the tilted target $p^\star\propto\mathcal{N}(0,1)e^{-(x-2)^2/(2\cdot0.25)}$, using the closed-form control @eq-l21-gauss-control (original figure, not from the deck; Euler-Maruyama with 1000 steps, 20000 paths). Left: base paths (gray) and controlled paths (blue). Right: the controlled terminal histogram matches $p^\star$ (red), which lies between the base density and the reward weight $e^{-g}$.](figures/lec21/hemmo0208-l21-gaussian-htransform.png){#fig-l21-gaussian width=85%}
+
+The simulation is a dozen lines of Euler-Maruyama integrating @eq-l21-gauss-control:
+
+```{.python}
+import numpy as np
+m, s, N, steps = 2.0, 0.5, 20_000, 1000
+dt, rng = 1.0 / steps, np.random.default_rng(0)
+alpha = lambda t, x: (m - x) / (s**2 + 1.0 - t)        # optimal control, eq-l21-gauss-control
+g = lambda x: (x - m) ** 2 / (2.0 * s**2)              # terminal cost (energy)
+
+x, run_cost = np.zeros(N), np.zeros(N)
+for i in range(steps):
+    a = alpha(i * dt, x)
+    run_cost += 0.5 * a**2 * dt                         # running cost
+    x = x + a * dt + np.sqrt(dt) * rng.standard_normal(N)
+print(x.mean(), x.var())            # about 1.60 and 0.199  (target N(1.6, 0.2))
+print((run_cost + g(x)).mean())     # about 2.40 (exact -log Z = 2.405)
+```
+
+With $\lambda = 1/s^2$, @eq-l21-gauss-control is the same feedback law as the RF-Inversion controller @eq-l21-rf-feedback, $(m - x)/(\lambda^{-1} + 1 - t)$. That is certainty equivalence (@prp-l21-certainty) at work: the Gaussian example is the RF-Inversion problem with Brownian noise added, still linear-quadratic. As $s\to0$ the control becomes $(m-x)/(1-t)$, the Brownian bridge drift pinned at $m$, the stochastic analogue of the rectified-flow conditional velocity.
+
+## Summary {#sec-l21-summary}
+
+* Reward alignment is sampling from $p^\star\propto p^{\mathrm{base}}e^{-g}$ when the pretrained model can be sampled but not evaluated. On path space, fitting a controlled SDE $dX = [b+\sigma\alpha]dt+\sigma dW$ to $\mathbb{P}^\star\propto\mathbb{P}^{\mathrm{base}}e^{-g(X_1)}$ by reverse KL is variational inference.
+* $\operatorname{KL}(\mathbb{P}^{\mathrm{cont}}\|\mathbb{P}^\star) = \operatorname{KL}(\mathbb{P}^{\mathrm{cont}}\|\mathbb{P}^{\mathrm{base}}) + \mathbb{E}[g(X_1)] + \log Z$, and by Girsanov the first term is $\tfrac12\mathbb{E}\int\|\alpha_t\|^2dt$. So alignment is SOC with quadratic running cost and terminal cost $g$, the running cost of OT and the Schrodinger bridge.
+* Certainty equivalence (linear dynamics, additive noise, quadratic cost) fails for neural-network drifts, which is why optimal control for reward tilting is mostly used with deterministic flow models.
+* PMP: $\dot p = -\nabla_x H$, $p(T) = \nabla h$, $u^\star = \arg\min_u H$, $H$ conserved. The adjoint ODE is backpropagation and must be solved per seed, which motivates Adjoint Matching. RF-Inversion gives $c^\star(z,t) = (y_1-z)/(\lambda^{-1}+1-t)\to(y_1-z)/(1-t)$, the rectified-flow conditional velocity.
+* HJB: $\partial_t V + \min_u\{R + \nabla V\cdot f\} = 0$, $V(T) = \Phi$, plus $\tfrac12\operatorname{tr}(\sigma\sigma^\top D^2V)$ in the stochastic case; necessary and sufficient. For control-affine quadratic problems $u^\star = -\nabla V$, and for alignment $\alpha^\star = \sigma^\top\nabla\log h_t$ with $h_t = \mathbb{E}[e^{-g(X_1)}\mid X_t]$ (Doob h-transform). The PMP costate is $\nabla V$ along the optimal trajectory.
+* Next: RL basics, with Bellman equations as discrete-time HJB; later, reward-weighted regression, reward score matching and DiffusionNFT as approximations of the value gradient.
+
+---
+
+*Based on the scribe note of Hyeonmo Kang, with the materials from Seungku Kim and Jongbok Lee. Edited by Jong Chul Ye.*

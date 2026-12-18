@@ -1,5 +1,5 @@
 ---
-title: "Alignment I: Stochastic Optimal Control, Pontryagin's Principle and the HJB Equation"
+title: "Stochastic Optimal Control, Pontryagin's Principle and the HJB Equation"
 ---
 
 

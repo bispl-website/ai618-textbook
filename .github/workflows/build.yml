@@ -23,9 +23,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # With a token: the TinyTeX install asks the GitHub API for the latest
+      # release, and without one it shares the runner IP's 60 requests an hour.
+      # On 2026-12-19 that came back 403 and the build failed before rendering.
       - uses: quarto-dev/quarto-actions/setup@v2
         with:
           tinytex: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Both formats, always. The PDF build is the one that catches raw HTML,
       # SVG figures and non-ASCII text; building only HTML hides them until
       # someone tries to print the book.

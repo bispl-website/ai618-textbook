@@ -1,10 +1,1669 @@
 ---
-title: "Diffusion DPO, DDPO, DanceGRPO and FlowGRPO"
+title: "Reward Fine-Tuning of Diffusion and Flow Models"
 ---
 
-::: {.callout-note}
-## Not yet written
-Lecture 23 of AI618, given 2026-12-08. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
+
+<!--
+Lecture 23 of AI618 (2026-12-08), taught from `Part 10 - Alignment of
+Diffusion and Flow Models_v7.pptx` slides 53-71.
+
+Built on the scribe note of Chaehyun Kim, with the materials from TaeHoon Lee.
+
+Written at stage 5 on 2026-12-19 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+## Overview
+
+Text-to-image diffusion and flow models are pre-trained to match a data
+distribution, but downstream objectives such as prompt alignment, aesthetic
+quality, and human preference are defined on the final generated image.
+Optimizing these objectives presents two challenges: the marginal likelihood
+of a generated image is intractable for diffusion models, and a single
+terminal reward must provide a training signal for multiple denoising steps.
+These methods build on the policy-gradient methods PPO
+[@coqls1229-schulman2017ppo] and GRPO [@coqls1229-shao2024deepseekmath] and on the
+stochastic optimal control view of KL-regularized reward maximization.
+
+@sec-ch24-mdp formulates diffusion sampling as a multi-step MDP.
+DDPO [@black2024training] applies policy-gradient methods to this formulation
+(@sec-ddpo), using the final reward to update each denoising step.
+DanceGRPO [@xue2025dancegrpo] introduces group-relative advantages and extends
+online RL to rectified-flow models (@sec-dancegrpo).
+FlowGRPO [@liu2026flow] derives a stochastic sampler for flow models that
+preserves the marginal distributions of the original ODE (@sec-flowgrpo).
+
+Diffusion-DPO [@wallace2024diffusion] extends DPO [@rafailov2023direct] to
+the denoising chain, deriving a tractable preference optimization loss
+based on denoising errors (@sec-diffusion-dpo).
+Adjoint matching [@domingoenrich2025adjoint] formulates reward fine-tuning as
+stochastic optimal control and computes timestep-specific training targets
+using a backward adjoint ODE (@sec-adjoint).
+Finally, @sec-failure discusses reward over-optimization and diversity
+collapse, including the role of KL regularization in mitigating these
+problems, and @sec-ch24-summary compares the methods in terms of their training
+objectives, credit assignment, and reward requirements.
+By the end, the reader should be able to derive the training objective of
+each method and explain the assumptions and approximations it relies on.
+
+## Notation
+
+| Symbol | Meaning |
+|---|---|
+| $\mathbf{c}$ | text prompt |
+| $\mathbf{x}_t$, $t = T, \ldots, 0$ | noisy image at diffusion time $t$; $\mathbf{x}_0$ is the clean image |
+| $p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})$ | one denoising step of the model with parameters $\theta$ |
+| $\mathbf{s}_t$, $\mathbf{a}_t$, $\pi$ | MDP state, action and policy |
+| $r(\mathbf{x}_0, \mathbf{c})$, $r(\mathbf{c}, \mathbf{x}_0)$ | reward on the final image (both orders denote the same function) |
+| $\mathcal{J}_{\text{DDRL}}(\theta)$ | expected final reward, the objective of DDPO |
+| $\theta_{\text{old}}$, $\rho_t(\theta)$ | parameters that generated the samples, and the per-step probability ratio |
+| $Q$, $V$, $A = Q - V$ | action value, state value and advantage under the current policy |
+| $b(\mathbf{c})$ | per-prompt reward baseline |
+| $p_{\text{ref}}$, $\beta$ | reference (pre-trained) model and strength of the KL regularization |
+| $\mathbf{x}_0^w$, $\mathbf{x}_0^l$ | preferred ("winning") and rejected ("losing") sample |
+| $\boldsymbol{\epsilon}_\theta$, $\boldsymbol{\epsilon}_{\text{ref}}$ | noise predictions of the model and the reference |
+| $\mathbf{z}_t$, $\mathbf{u}_t$ | latent and velocity of a rectified flow; $t = 0$ is data, $t = 1$ is noise |
+| $\varepsilon_t$ | noise scale of the sampling SDE (not the clip range) |
+| $G$, $A_i$ | group size and group-relative advantage |
+| $\epsilon$ | clip range of the PPO/GRPO objective |
+| $\mathbf{X}_t$, $\mathbf{W}_t$ | state of a generative SDE and Brownian motion; $t = 0$ is noise, $t = 1$ is data |
+| $b(\mathbf{x}, t)$, $\sigma(t)$ | drift and diffusion coefficient of the pre-trained SDE (this $b$ is not the baseline) |
+| $u$, $V(\mathbf{x}, t)$, $a(t)$ | control (fine-tuned network), cost-to-go (the negative of the value) and adjoint state |
+
+## Diffusion Sampling as a Multi-Step MDP {#sec-ch24-mdp}
+
+### Why Reward Fine-Tuning Needs a New Formulation
+
+For a language model, reward fine-tuning is a direct application of PPO or
+GRPO: the model already is a policy over tokens, and the likelihood of a
+generated sequence is a product of token probabilities that the model computes
+exactly. For a diffusion model it is not clear how to do the same, for two
+reasons.
+
+1. The likelihood of a generated image, $p_\theta(\mathbf{x}_0 \mid \mathbf{c})$, is not
+   available in closed form. It is a marginal over the whole denoising chain
+   $\mathbf{x}_T, \mathbf{x}_{T-1}, \ldots, \mathbf{x}_1$.
+2. The rewards we care about are functions of the final image only.
+
+A motivating example is prompt-image alignment. We ask a diffusion model for
+"a monkey washing dishes". A multimodal language model, LLaVA
+[@liu2023visual], is shown the generated image and asked what is happening in
+it; it answers with a caption. The reward is the similarity between that
+caption and the original prompt, measured by BERTScore [@zhang2019bertscore].
+Fine-tuning should then push the model toward images whose content matches
+their prompt. Note what kind of function this reward is: it is a black box (a
+call to LLaVA and a text-similarity model), it is not differentiable with
+respect to the image in any useful way, and it is only defined for a clean
+image --- a noisy $\mathbf{x}_t$ has no meaningful caption.
+
+![The diffusion model generates an image for the prompt; LLaVA answers "what
+is happening in this image?"; BERTScore compares the answer with the prompt.
+The reward is computed from the finished image only and is not differentiated
+through, so it can be used through a policy-gradient method. Reproduced from
+[@black2024training].](figures/lec23/chaehyun1-fig1-vlm-reward.png){#fig-vlm-reward width=95%}
+
+@fig-vlm-reward shows the whole loop. In the DDPO experiments the prompts
+follow the template "a(n) [animal] [activity]", with an animal from a list of
+45 common animals and one of three activities ("riding a bike", "playing
+chess", "washing dishes"), and the reward is the BERTScore recall of LLaVA's
+description against the prompt [@black2024training].
+
+DDPO (Denoising Diffusion Policy Optimization) [@black2024training] is one of
+the first methods to address this. Its key idea is closely related to standard
+PPO. Its central contribution, however, is to formulate the denoising process
+as a multi-step MDP, enabling standard policy-gradient methods to directly
+optimize diffusion models for arbitrary downstream rewards.
+
+### The Denoising Process
+
+With a stochastic sampler (DDPM [@ho2020], or DDIM [@ddim] with
+nonzero noise), each denoising step of a trained model is an isotropic Gaussian,
+
+$$
+p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})
+  = \mathcal{N}\!\left(\mathbf{x}_{t-1};\, \mu_\theta(\mathbf{x}_t, t, \mathbf{c}),\, \sigma_t^2 \mathbf{I}\right),
+$$ {#eq-denoise-step}
+
+where the mean $\mu_\theta$ is computed from the network output and the
+variance $\sigma_t^2$ is fixed by the sampler and does not depend on $\theta$.
+Sampling starts from $\mathbf{x}_T \sim \mathcal{N}(0, \mathbf{I})$ and applies
+@eq-denoise-step for $t = T, \ldots, 1$.
+
+### States, Actions and Policy
+
+The observation of DDPO is that this iterative denoising procedure is a
+**multi-step MDP** in which one denoising step is one action.
+
+::: {#def-denoising-mdp}
+## Denoising MDP [@black2024training]
+$$
+\begin{aligned}
+\mathbf{s}_t &\triangleq (\mathbf{c},\, t,\, \mathbf{x}_t), &
+\pi(\mathbf{a}_t \mid \mathbf{s}_t) &\triangleq p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c}), &
+P(\mathbf{s}_{t+1} \mid \mathbf{s}_t, \mathbf{a}_t) &\triangleq \left(\delta_{\mathbf{c}},\, \delta_{t-1},\, \delta_{\mathbf{x}_{t-1}}\right), \\
+\mathbf{a}_t &\triangleq \mathbf{x}_{t-1}, &
+\rho_0(\mathbf{s}_0) &\triangleq \left(p(\mathbf{c}),\, \delta_T,\, \mathcal{N}(0, \mathbf{I})\right), &
+R(\mathbf{s}_t, \mathbf{a}_t) &\triangleq
+  \begin{cases} r(\mathbf{x}_0, \mathbf{c}) & \text{if } t = 0, \\ 0 & \text{otherwise.} \end{cases}
+\end{aligned}
+$$
 :::
+
+Read line by line:
+
+- **State** $\mathbf{s}_t = (\mathbf{c}, t, \mathbf{x}_t)$: the text prompt, the current time step, and
+  the current noisy image. The time must be part of the state because the same
+  network acts differently at different noise levels.
+- **Action** $\mathbf{a}_t = \mathbf{x}_{t-1}$: the next, one-step-denoised image. The action
+  space is the image space itself.
+- **Policy** $\pi(\mathbf{a}_t \mid \mathbf{s}_t) = p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})$: given the
+  state, the policy produces the transition from the current noisy image to the
+  next, less noisy one. This is nothing but the prompt-conditioned denoising
+  step @eq-denoise-step. Fine-tuning the diffusion model **is** changing the
+  policy.
+- **Initial state** $\rho_0$: draw a prompt from $p(\mathbf{c})$, set the time to $T$,
+  and draw pure noise $\mathbf{x}_T \sim \mathcal{N}(0, \mathbf{I})$.
+- **Transition** $P(\mathbf{s}_{t+1} \mid \mathbf{s}_t, \mathbf{a}_t)$: the next state keeps the same
+  prompt, decreases the time by one, and takes the chosen action as its image.
+  Every component is a Dirac delta, so the transition is **deterministic**. All
+  the randomness of a trajectory sits in the initial state and in the policy.
+
+One point of notation needs care. The letter $t$ plays two roles in
+@def-denoising-mdp: in $P(\mathbf{s}_{t+1} \mid \mathbf{s}_t, \mathbf{a}_t)$ the subscript $t+1$ means
+"the state after $\mathbf{s}_t$", while the diffusion time stored in that next state is
+$t-1$. One step forward in the MDP is one step backward in diffusion time, so
+$\mathbf{s}_{t+1}$ should be read as "the next state", not as "diffusion time $t+1$".
+
+### Where the Reward Lands
+
+The reward $R(\mathbf{s}_t, \mathbf{a}_t)$ is zero at every intermediate step. It is nonzero
+only at the end of the chain, where the clean image $\mathbf{x}_0$ is available, and
+there it equals the reward model, for example the BERTScore of the LLaVA
+caption: $R = r(\mathbf{x}_0, \mathbf{c})$. Following [@black2024training], this final step is labelled
+$t = 0$. Such a reward is called **sparse**: every earlier step has to be
+credited from that single number.
+
+Summing the per-step rewards along a trajectory
+$\tau = (\mathbf{s}_0, \mathbf{a}_0, \mathbf{s}_1, \mathbf{a}_1, \ldots)$, every term but the last vanishes, so the
+return is simply $r(\mathbf{x}_0, \mathbf{c})$ and no discounting is needed. The RL objective is
+therefore the expected reward of the final image,
+
+$$
+\mathcal{J}_{\text{DDRL}}(\theta)
+  = \mathbb{E}_{\mathbf{c} \sim p(\mathbf{c}),\; \mathbf{x}_0 \sim p_\theta(\mathbf{x}_0 \mid \mathbf{c})}
+    \left[ r(\mathbf{x}_0, \mathbf{c}) \right].
+$$ {#eq-jddrl}
+
+### Why the Per-Step View Is Tractable
+
+The point of the construction is that, although $p_\theta(\mathbf{x}_0 \mid \mathbf{c})$ is
+intractable, every quantity the MDP needs is not. Because the transitions are
+deterministic and the initial distribution does not depend on $\theta$, the
+density of a whole trajectory factorizes into policy terms:
+
+$$
+p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})
+  = \mathcal{N}(\mathbf{x}_T;\, 0, \mathbf{I}) \prod_{t=1}^{T} p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c}).
+$$ {#eq-traj-density}
+
+Each factor is the Gaussian @eq-denoise-step, so with $d$ the dimension of
+$\mathbf{x}$ its log-density is explicit:
+
+$$
+\log p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})
+  = -\frac{\lVert \mathbf{x}_{t-1} - \mu_\theta(\mathbf{x}_t, t, \mathbf{c}) \rVert^2}{2 \sigma_t^2}
+    - \frac{d}{2} \log\!\left(2 \pi \sigma_t^2\right).
+$$ {#eq-logprob}
+
+The second term does not depend on $\theta$, so differentiating the first by
+the chain rule gives the gradient of the log-policy,
+
+$$
+\nabla_\theta \log p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})
+  = \frac{1}{\sigma_t^2}
+    \left( \frac{\partial \mu_\theta(\mathbf{x}_t, t, \mathbf{c})}{\partial \theta} \right)^{\top}
+    \left( \mathbf{x}_{t-1} - \mu_\theta(\mathbf{x}_t, t, \mathbf{c}) \right).
+$$ {#eq-score-step}
+
+If the action was sampled from the current model as
+$\mathbf{x}_{t-1} = \mu_\theta + \sigma_t \boldsymbol{\xi}_t$ with
+$\boldsymbol{\xi}_t \sim \mathcal{N}(0, \mathbf{I})$, then
+$\mathbf{x}_{t-1} - \mu_\theta = \sigma_t \boldsymbol{\xi}_t$, and
+@eq-score-step becomes
+$\sigma_t^{-1} (\partial \mu_\theta / \partial \theta)^{\top} \boldsymbol{\xi}_t$:
+one backward pass through the network per step, with no access to the
+intractable marginal.
+
+The formula also shows why stochastic denoising transitions are important for
+DDPO. If $\sigma_t = 0$ (deterministic DDIM or an ODE sampler), the policy
+becomes a point mass, and the Gaussian log-density and its score-function
+gradient are no longer defined. Therefore, the DDPO estimator requires a
+stochastic sampler.
+
+
+## DDPO: Policy Gradient over the Denoising Trajectory {#sec-ddpo}
+
+With the MDP in place, maximizing @eq-jddrl is a standard RL problem. DDPO
+gives two gradient estimators: a policy-gradient one, and a ratio-based one
+that leads to a PPO-type algorithm.
+
+### The Score-Function Estimator
+
+Fix a prompt and write the expectation over trajectories as an integral. The
+log-derivative trick $\nabla_\theta p_\theta = p_\theta \nabla_\theta \log p_\theta$
+moves the gradient inside:
+
+$$
+\begin{aligned}
+\nabla_\theta\, \mathbb{E}_{\mathbf{x}_{0:T} \sim p_\theta(\cdot \mid \mathbf{c})}\left[ r(\mathbf{x}_0, \mathbf{c}) \right]
+  &= \int r(\mathbf{x}_0, \mathbf{c})\, \nabla_\theta p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})\, d\mathbf{x}_{0:T} \\
+  &= \int r(\mathbf{x}_0, \mathbf{c})\, p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})\, \nabla_\theta \log p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})\, d\mathbf{x}_{0:T} \\
+  &= \mathbb{E}_{\mathbf{x}_{0:T} \sim p_\theta(\cdot \mid \mathbf{c})}
+     \left[ r(\mathbf{x}_0, \mathbf{c})\, \nabla_\theta \log p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c}) \right].
+\end{aligned}
+$$ {#eq-logtrick}
+
+The reward is never differentiated, so it can be the black-box LLaVA reward.
+Taking the logarithm of @eq-traj-density, the prior term
+$\log \mathcal{N}(\mathbf{x}_T; 0, \mathbf{I})$ does not depend on $\theta$, and the transitions
+contribute nothing, so only the policy terms survive. Averaging over prompts
+gives the score-function estimator, $\text{DDPO}_{\text{SF}}$:
+
+$$
+\nabla_\theta \mathcal{J}_{\text{DDRL}}
+  = \mathbb{E}\left[ \sum_{t=0}^{T}
+      \nabla_\theta \log p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})\; r(\mathbf{x}_0, \mathbf{c}) \right],
+$$ {#eq-ddpo-sf}
+
+where the expectation is over $\mathbf{c} \sim p(\mathbf{c})$ and trajectories from the current
+model. The summation range $t = 0, \ldots, T$ follows [@black2024training]; it
+should be read as "over every denoising step of the trajectory". In the
+factorization @eq-traj-density these are the $T$ policy factors
+$p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})$, $t = T, \ldots, 1$,
+and the derivation above produces exactly one score term for each of them. In
+practice one samples a batch of prompts and full trajectories, stores every
+pair $(\mathbf{x}_t, \mathbf{x}_{t-1})$, evaluates the reward on each final
+image, and replaces the expectation by a batch mean, each term computed by
+@eq-score-step. This is REINFORCE on the denoising MDP. Its cost is that the
+samples must come from the current parameters: one batch of expensive
+rollouts buys a single gradient step.
+
+### The Importance-Sampling Estimator and the PPO-Type Update
+
+To take several optimization steps on one batch, the samples are drawn from the
+parameters $\theta_{\text{old}}$ that generated them and corrected by a
+probability ratio. This gives $\text{DDPO}_{\text{IS}}$:
+
+$$
+\nabla_\theta \mathcal{J}_{\text{DDRL}}
+  = \mathbb{E}\left[ \sum_{t=0}^{T}
+      \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})}{p_{\theta_{\text{old}}}(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})}\;
+      \nabla_\theta \log p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})\; r(\mathbf{x}_0, \mathbf{c}) \right],
+$$ {#eq-ddpo-is}
+
+where now the trajectories come from $p_{\theta_{\text{old}}}$. How this
+estimator relates to @eq-ddpo-sf when the expectation is taken with respect to
+the old policy can be checked in two steps.
+
+*Exact cancellation at the trajectory level.* For any function $f$ of the
+trajectory,
+
+$$
+\mathbb{E}_{p_{\theta_{\text{old}}}}\!\left[
+  \frac{p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})}{p_{\theta_{\text{old}}}(\mathbf{x}_{0:T} \mid \mathbf{c})}\, f \right]
+  = \int p_{\theta_{\text{old}}}\, \frac{p_\theta}{p_{\theta_{\text{old}}}}\, f
+  = \mathbb{E}_{p_\theta}[f],
+$$
+
+so the old density cancels and importance sampling with the full trajectory
+ratio reproduces @eq-ddpo-sf exactly. That ratio, however, is a product of $T$
+per-step ratios (the prior terms cancel), and its variance grows quickly with
+the number of steps.
+
+*Per-step ratios, as in PPO.* @eq-ddpo-is uses one ratio per step instead.
+Since $\nabla_\theta \rho_t = \rho_t \nabla_\theta \log p_\theta$ for the
+per-step ratio
+$\rho_t(\theta) = p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c}) / p_{\theta_{\text{old}}}(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{c})$,
+@eq-ddpo-is is the gradient of the surrogate
+$\mathbb{E}_{\theta_{\text{old}}}[\, r(\mathbf{x}_0, \mathbf{c}) \sum_t \rho_t(\theta) \,]$.
+At $\theta = \theta_{\text{old}}$ every $\rho_t = 1$ and the sampling
+distributions coincide, so the two estimators are identical at the start of
+each round. Away from $\theta_{\text{old}}$ the per-step form is an
+approximation, accurate only while the new policy stays close to the old one.
+
+To keep it close, DDPO uses the clipped trust region of PPO
+[@coqls1229-schulman2017ppo], replacing the raw reward by a normalized one $\hat{A}$:
+
+$$
+L^{\text{clip}}(\theta)
+  = \mathbb{E}_{\theta_{\text{old}}}\left[ \sum_{t=0}^{T}
+      \min\!\left( \rho_t(\theta)\, \hat{A},\;
+      \operatorname{clip}\!\left(\rho_t(\theta),\, 1 - \epsilon,\, 1 + \epsilon\right) \hat{A}
+      \right) \right].
+$$ {#eq-ddpo-clip}
+
+While $\rho_t$ stays in $[1 - \epsilon, 1 + \epsilon]$, the gradient
+corresponds to the unclipped estimator with the normalized reward $\hat{A}$;
+once it leaves the interval in the direction the advantage favours, the
+clipped branch is constant and the step gets no update signal. In the DDPO
+implementation $\hat{A}$ is the final reward standardized per prompt,
+$\hat{A} = (r(\mathbf{x}_0, \mathbf{c}) - \bar{r}_{\mathbf{c}}) / \mathrm{sd}_{\mathbf{c}}$,
+with a running mean $\bar{r}_{\mathbf{c}}$ and standard deviation
+$\mathrm{sd}_{\mathbf{c}}$ of the rewards seen for prompt $\mathbf{c}$, and the
+clip range is very small, $\epsilon = 10^{-4}$ [@black2024training].
+
+
+### The Credit Assignment Problem across Timesteps
+
+The difficulty lies in @eq-ddpo-sf itself: every step of the trajectory is
+weighted by the same number $r(\mathbf{x}_0, \mathbf{c})$. The reward is given
+only for the clean image, making it difficult to distinguish the
+contributions of individual denoising steps. Estimating a value function at
+each noise level is one way to provide more informative learning signals for
+intermediate steps.
+
+The action value of step $t$ is the expected final reward, under the current
+policy, given the image just produced,
+
+$$
+Q(\mathbf{s}_t, \mathbf{a}_t) = \mathbb{E}\left[ r(\mathbf{x}_0, \mathbf{c}) \mid \mathbf{x}_{t-1}, \mathbf{c} \right],
+$$
+
+and the state value is $V(\mathbf{s}_t) = \mathbb{E}[\, r(\mathbf{x}_0, \mathbf{c}) \mid \mathbf{x}_t, \mathbf{c} \,]$.
+Replacing $r(\mathbf{x}_0, \mathbf{c})$ by $Q(\mathbf{s}_t, \mathbf{a}_t)$ in
+@eq-ddpo-sf does not change the expected gradient (condition on
+$(\mathbf{s}_t, \mathbf{a}_t)$ and use the tower rule), and subtracting any
+baseline $b(\mathbf{s}_t)$ that does not depend on the action is free:
+
+$$
+\mathbb{E}_{\mathbf{a}_t \sim \pi}\left[ \nabla_\theta \log \pi(\mathbf{a}_t \mid \mathbf{s}_t)\, b(\mathbf{s}_t) \right]
+  = b(\mathbf{s}_t)\, \nabla_\theta \int \pi(\mathbf{a}_t \mid \mathbf{s}_t)\, d\mathbf{a}_t
+  = b(\mathbf{s}_t)\, \nabla_\theta 1 = 0.
+$$
+
+A timestep-specific learning signal is therefore the advantage
+$A(\mathbf{s}_t, \mathbf{a}_t) = Q(\mathbf{s}_t, \mathbf{a}_t) - V(\mathbf{s}_t)$:
+how much this particular denoising step raised the expected final reward.
+
+With the per-prompt baseline $b(\mathbf{c})$ used in practice, the weight
+attached to step $t$ decomposes as
+
+$$
+r(\mathbf{x}_0, \mathbf{c}) - b(\mathbf{c})
+  = \underbrace{A(\mathbf{s}_t, \mathbf{a}_t)}_{\text{credit of step } t}
+  + \underbrace{V(\mathbf{s}_t) - b(\mathbf{c})}_{\text{baseline error}}
+  + \underbrace{r(\mathbf{x}_0, \mathbf{c}) - Q(\mathbf{s}_t, \mathbf{a}_t)}_{\text{noise of later steps}}.
+$$ {#eq-credit}
+
+The last term has zero mean given $(\mathbf{s}_t, \mathbf{a}_t)$, so the
+on-policy estimator with an action-independent baseline remains unbiased.
+However, this term introduces additional variance due to the randomness of
+subsequent denoising steps. Moreover, the per-prompt baseline does not account
+for variations in state values across timesteps. Consequently, sharing the
+same final reward across all denoising steps can increase the variance of the
+policy gradient estimator, requiring more samples for accurate gradient
+estimation.
+
+Estimating $Q$ or $V$ at intermediate noise levels can provide
+timestep-specific learning signals, but learning these value functions for
+noisy images is challenging. DDPO does not attempt it. Adjoint matching (@sec-adjoint) addresses this problem by computing a timestep-specific
+signal from an additional backward ODE.
+
+### Example: Gradient Variance in DDPO {#sec-credit-example}
+
+How large is the noise term in @eq-credit? In a real diffusion model $Q$ and
+$V$ are unknown, but in a linear-Gaussian toy chain they are exact, so the
+two weightings can be compared directly. Take a 1-D chain (scalar states,
+so not set in bold) with $T = 50$ steps,
+
+$$
+x_T \sim \mathcal{N}(0, 1), \qquad
+x_{t-1} = x_t + \theta_t + \sigma \xi_t, \quad \xi_t \sim \mathcal{N}(0, 1),
+\qquad r(x_0) = -(x_0 - g)^2,
+$$ {#eq-toy-chain}
+
+with $\sigma = 0.2$, target $g = 2$, and the "pre-trained" policy
+$\theta_t = 0$. The score of step $t$ is
+$\partial_{\theta_t} \log \pi = \xi_t / \sigma$. Given $x_t$, there are $t$
+steps left, so $x_0 \mid x_t \sim \mathcal{N}(x_t, t \sigma^2)$ and
+
+$$
+V(x_t) = -\left( (x_t - g)^2 + t \sigma^2 \right), \qquad
+Q(x_t, x_{t-1}) = V(x_{t-1}) \text{ with } t-1 \text{ steps left}.
+$$
+
+The exact gradient is the same for every step: since $x_0$ has mean
+$\sum_t \theta_t = 0$, $\partial_{\theta_t} \mathcal{J} = -2\, \mathbb{E}[x_0 - g] = 2g = 4$.
+We estimate it per step with the DDPO weight $(\xi_t/\sigma)(r - b)$, with
+$b$ the mean reward, and with the advantage weight $(\xi_t/\sigma)(Q - V)$,
+from $4 \times 10^5$ simulated chains.
+
+```{.python}
+import numpy as np
+T, sigma, g, N = 50, 0.2, 2.0, 400_000
+rng = np.random.default_rng(0)
+V = lambda x, k: -((x - g) ** 2 + k * sigma ** 2)   # k = steps left
+
+xs, xis = [rng.standard_normal(N)], []               # x_T ~ N(0, 1)
+for t in range(T, 0, -1):
+    xis.append(rng.standard_normal(N))
+    xs.append(xs[-1] + sigma * xis[-1])              # theta_t = 0
+r = -(xs[-1] - g) ** 2
+b = r.mean()
+
+for i, t in enumerate(range(T, 0, -1)):
+    score = xis[i] / sigma
+    g_ddpo = score * (r - b)                         # shared final reward
+    g_adv = score * (V(xs[i + 1], t - 1) - V(xs[i], t))   # exact advantage
+    if t in (50, 25, 1):
+        print(t, g_ddpo.mean(), g_adv.mean(), g_ddpo.var(), g_adv.var())
+```
+
+| step $t$ | mean, DDPO weight | mean, advantage | variance, DDPO weight | variance, advantage | ratio |
+|---|---|---|---|---|---|
+| 50 | 3.95 | 4.00 | 1702 | 44.4 | 38 |
+| 25 | 4.04 | 4.00 | 1699 | 56.8 | 30 |
+| 1  | 4.04 | 4.01 | 1685 | 68.4 | 25 |
+
+: Per-step gradient estimates in the toy chain @eq-toy-chain. The exact value is 4 for every step. {#tbl-credit}
+
+![Both weightings estimate the same gradient (left), but sharing the final
+reward results in approximately 25 to 38 times higher gradient variance than
+using the exact advantage (right). Since the number of samples needed for a
+given accuracy scales with the variance, DDPO needs roughly 25 to 38 times
+more trajectories here to match an estimator with exact per-step
+credit.](figures/lec23/chaehyun1-fig3-credit.png){#fig-credit width=100%}
+
+@tbl-credit and @fig-credit confirm @eq-credit numerically. Both estimators
+yield means close to the exact value 4, with Monte Carlo error and a
+negligible finite-sample bias in the DDPO estimator. However, the DDPO
+gradient estimator has variance about 1700 at every step, because each step
+inherits the whole randomness of the chain: the initial noise $x_T$ and all 50
+noise draws. The advantage weight depends only on the current state $x_t$ and
+the step's own noise $\xi_t$. (The ratio varies between 25 and 38 because the
+advantage-based estimator's variance increases along the chain, while the DDPO
+estimator's variance remains nearly constant.) This is a toy with a quadratic
+reward and one dimension; for an image model with a learned black-box reward
+the gap is difficult to compute analytically, but the randomness of
+subsequent denoising steps can similarly contribute to gradient variance.
+
+### Effects of Reward Fine-Tuning in DDPO
+
+DDPO fine-tunes the UNet of Stable Diffusion v1.4 using 50 denoising
+steps and 256 trajectories per iteration [@black2024training].
+
+@fig-ddpo-results shows how different reward functions affect the
+generated images compared to the pre-trained model:
+
+- **Aesthetic quality:** Maximizing the aesthetic score transforms
+  photographic images into more artistic and stylized images.
+- **Compressibility:** Minimizing the JPEG file size produces simpler
+  images with smoother textures and flatter backgrounds.
+- **Incompressibility:** Maximizing the JPEG file size produces images
+  with more high-frequency details, sharp edges, and complex textures.
+
+![The same animal prompts for the pre-trained model and for models fine-tuned
+with each of the three rewards. Each reward pulls the images in a visibly
+different direction, matching what it measures. Reproduced from
+[@black2024training].](figures/lec23/chaehyun1-fig4-ddpo-results.png){#fig-ddpo-results width=100%}
+
+These results demonstrate that DDPO can adapt a pre-trained diffusion
+model to different downstream objectives by optimizing the corresponding
+reward functions.
+
+
+
+
+## Diffusion-DPO: Transporting DPO to a Diffusion Likelihood {#sec-diffusion-dpo}
+
+### From RLHF to a Closed-Form Optimum
+
+Direct preference optimization (DPO) was developed for language models
+[@rafailov2023direct] and later carried over to diffusion models as
+Diffusion-DPO [@wallace2024diffusion]. Both start from the KL-regularized
+objective of reinforcement learning from human feedback (RLHF),
+
+$$
+\max_{p_\theta}\;
+\mathbb{E}_{\mathbf{c} \sim \mathcal{D}_c,\; \mathbf{x}_0 \sim p_\theta(\mathbf{x}_0 \mid \mathbf{c})}
+\left[ r(\mathbf{c}, \mathbf{x}_0) \right]
+- \beta\, \mathbb{D}_{\mathrm{KL}}\!\left[ p_\theta(\mathbf{x}_0 \mid \mathbf{c}) \,\Vert\, p_{\text{ref}}(\mathbf{x}_0 \mid \mathbf{c}) \right],
+$$ {#eq-rlhf}
+
+where $\mathcal{D}_c$ is a set of prompts, $p_{\text{ref}}$ is the pre-trained
+(reference) model, and $\beta > 0$ sets how far the fine-tuned model may move
+away from it. The reward is written $r(\mathbf{c}, \mathbf{x}_0)$ here; it is
+the same function as $r(\mathbf{x}_0, \mathbf{c})$ in @sec-ch24-mdp.
+
+A related formulation arises in stochastic optimal control (SOC).
+Multiplying @eq-rlhf by $-1$ and dividing by $\beta$ gives the equivalent
+minimization
+
+$$
+\min_{p_\theta}\;
+\mathbb{D}_{\mathrm{KL}}\!\left[ p_\theta(\mathbf{x}_0 \mid \mathbf{c}) \,\Vert\, p_{\text{ref}}(\mathbf{x}_0 \mid \mathbf{c}) \right]
+- \mathbb{E}_{p_\theta}\!\left[ r(\mathbf{c}, \mathbf{x}_0) / \beta \right].
+$$
+
+SOC considers a path-space version of the KL-regularized reward
+optimization problem. Let
+$\mathbb{P}^{\text{base}}$ be the path distribution of the pre-trained
+generative SDE, run from noise at $t = 0$ to the sample $\mathbf{X}_1$ at
+$t = 1$, and $\mathbb{P}^{\text{cont}}$ that of a fine-tuned (controlled) SDE.
+With a terminal reward $g$ (here $g = r/\beta$),
+
+$$
+\mathbb{P}^\star = \arg\min_{\mathbb{P}^{\text{cont}}}
+\left[ \mathrm{KL}\!\left( \mathbb{P}^{\text{cont}} \,\Vert\, \mathbb{P}^{\text{base}} \right)
+- \mathbb{E}_{\mathbb{P}^{\text{cont}}}\!\left[ g(\mathbf{X}_1) \right] \right].
+$$
+
+Suppose the controlled SDE differs from the base one only by a control
+$\alpha_t$ in the drift:
+
+$$
+\text{base: } d\mathbf{X}_t = b_t(\mathbf{X}_t)\, dt + \sigma_t\, d\mathbf{W}_t,
+\qquad
+\text{controlled: } d\mathbf{X}_t = \left( b_t(\mathbf{X}_t) + \sigma_t \alpha_t(\mathbf{X}_t) \right) dt + \sigma_t\, d\mathbf{W}_t .
+$$
+
+By the Girsanov theorem the KL between the two path distributions is the
+expected control energy,
+$\mathrm{KL}(\mathbb{P}^{\text{cont}} \Vert \mathbb{P}^{\text{base}})
+= \mathbb{E}_{\mathbb{P}^{\text{cont}}} \int_0^1 \frac{1}{2} \lVert \alpha_t(\mathbf{X}_t) \rVert^2 dt$,
+so the problem becomes one over the control:
+
+$$
+\alpha^\star = \arg\min_{\alpha}\; \mathbb{E}_{\mathbb{P}^{\text{cont}}}\!\left[
+\int_0^1 \frac{1}{2} \lVert \alpha_t(\mathbf{X}_t) \rVert^2 dt - g(\mathbf{X}_1) \right].
+$$
+
+The KL penalty of RLHF is thus the cost of changing the pre-trained model.
+Without a constraint on the initial distribution, the minimizer over
+path distributions is $d\mathbb{P}^\star / d\mathbb{P}^{\text{base}} = e^{g(\mathbf{X}_1)}/Z$,
+whose terminal marginal is the reward-tilted distribution
+$p^{\text{base}}(\mathbf{x})\, e^{g(\mathbf{x})}/Z$. With a fixed initial distribution,
+this solution can be recovered when the base process satisfies
+the memoryless condition.
+
+The maximizer of @eq-rlhf has a closed form,
+
+$$
+\begin{aligned}
+p^*_\theta(\mathbf{x}_0 \mid \mathbf{c})
+&= \frac{1}{Z(\mathbf{c})}\, p_{\text{ref}}(\mathbf{x}_0 \mid \mathbf{c})
+\exp\!\left( r(\mathbf{c}, \mathbf{x}_0) / \beta \right), \\
+Z(\mathbf{c})
+&= \int p_{\text{ref}}(\mathbf{x}_0 \mid \mathbf{c})\,
+\exp\!\left( r(\mathbf{c}, \mathbf{x}_0) / \beta \right) d\mathbf{x}_0,
+\end{aligned}
+$$ {#eq-rlhf-opt}
+
+the reward-tilted distribution: the reference model reweighted toward
+high-reward images, with $Z(\mathbf{c})$ the normalizing constant. Despite the subscript, $p^*_\theta$ is the optimal distribution, which is not necessarily a member of the model family. To see why it is optimal, fix $\mathbf{c}$ and expand
+$\mathbb{D}_{\mathrm{KL}}[p_\theta \Vert p^*_\theta]$ using @eq-rlhf-opt:
+
+$$
+\begin{aligned}
+\mathbb{D}_{\mathrm{KL}}\!\left[ p_\theta \,\Vert\, p^*_\theta \right]
+&= \mathbb{E}_{p_\theta}\!\left[ \log p_\theta - \log p_{\text{ref}}
+   - r/\beta + \log Z \right] \\
+&= \mathbb{D}_{\mathrm{KL}}\!\left[ p_\theta \,\Vert\, p_{\text{ref}} \right]
+   - \tfrac{1}{\beta}\, \mathbb{E}_{p_\theta}[r] + \log Z .
+\end{aligned}
+$$
+
+Multiplying by $-\beta$ and rearranging, the objective of @eq-rlhf for this
+prompt is
+
+$$
+\mathbb{E}_{p_\theta}[r] - \beta\, \mathbb{D}_{\mathrm{KL}}\!\left[ p_\theta \,\Vert\, p_{\text{ref}} \right]
+= -\beta\, \mathbb{D}_{\mathrm{KL}}\!\left[ p_\theta \,\Vert\, p^*_\theta \right] + \beta \log Z(\mathbf{c}).
+$$
+
+The last term does not depend on $p_\theta$, and the KL divergence is
+nonnegative and zero only when $p_\theta = p^*_\theta$, so the maximum is
+attained exactly at @eq-rlhf-opt (provided the model family is rich enough to
+contain it). The closed form cannot be used directly. Sampling from $p^*_\theta$ or
+evaluating it requires $Z(\mathbf{c})$, an integral over all images, and the
+reward function itself is usually unknown. The next subsection shows how DPO
+avoids both problems.
+
+### The Bradley-Terry Model and the DPO Loss
+
+What is available instead is human preferences between two samples for the
+same prompt, written $\mathbf{x}_0^w \succ \mathbf{x}_0^l \mid \mathbf{c}$
+("winner" over "loser"). The Bradley-Terry model [@bradley1952rank] turns
+scores into preference probabilities. If item $i$ has score $\theta_i$ (a scalar score, not the model parameters),
+
+$$
+P(i \succ j) = \frac{e^{\theta_i}}{e^{\theta_i} + e^{\theta_j}}
+= \frac{1}{1 + e^{-(\theta_i - \theta_j)}} = \sigma(\theta_i - \theta_j),
+$$
+
+with $\sigma$ the logistic sigmoid. Using the reward as the score gives
+
+$$
+p_{\text{BT}}(\mathbf{x}_0^w \succ \mathbf{x}_0^l \mid \mathbf{c})
+= \sigma\!\left( r(\mathbf{c}, \mathbf{x}_0^w) - r(\mathbf{c}, \mathbf{x}_0^l) \right),
+$$ {#eq-bt}
+
+and the negative log-likelihood of a preference dataset is the loss for
+fitting a reward model $r_\phi$ with parameters $\phi$:
+
+$$
+L_{\text{BT}}(\phi) = -\mathbb{E}_{\mathbf{c}, \mathbf{x}_0^w, \mathbf{x}_0^l}
+\left[ \log \sigma\!\left( r_\phi(\mathbf{c}, \mathbf{x}_0^w) - r_\phi(\mathbf{c}, \mathbf{x}_0^l) \right) \right].
+$$
+
+DPO skips the reward model. Taking the logarithm of both sides of
+@eq-rlhf-opt and solving for the reward,
+
+$$
+r(\mathbf{c}, \mathbf{x}_0)
+= \beta \log \frac{p^*_\theta(\mathbf{x}_0 \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}_0 \mid \mathbf{c})}
++ \beta \log Z(\mathbf{c}).
+$$ {#eq-dpo-reward}
+
+Only the difference of rewards enters @eq-bt, and both samples share the
+prompt, so $\beta \log Z(\mathbf{c})$ cancels:
+
+$$
+r(\mathbf{c}, \mathbf{x}_0^w) - r(\mathbf{c}, \mathbf{x}_0^l)
+= \beta \log \frac{p^*_\theta(\mathbf{x}_0^w \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}_0^w \mid \mathbf{c})}
+- \beta \log \frac{p^*_\theta(\mathbf{x}_0^l \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}_0^l \mid \mathbf{c})}.
+$$
+
+The intractable normalizing constant has disappeared. Replacing the optimal
+distribution $p^*_\theta$ by the model $p_\theta$ being trained --- by
+@eq-dpo-reward every model is the optimum for some reward, so fitting the
+model is the same as fitting that implicit reward --- the Bradley-Terry
+log-likelihood becomes the DPO loss:
+
+$$
+L_{\text{DPO}}(\theta)
+= -\mathbb{E}_{\mathbf{c}, \mathbf{x}_0^w, \mathbf{x}_0^l}\!\left[
+\log \sigma\!\left(
+\beta \log \frac{p_\theta(\mathbf{x}_0^w \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}_0^w \mid \mathbf{c})}
+- \beta \log \frac{p_\theta(\mathbf{x}_0^l \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}_0^l \mid \mathbf{c})}
+\right) \right].
+$$ {#eq-dpo}
+
+Minimizing @eq-dpo encourages a larger implicit reward for the winning
+sample relative to the losing one. Every training example is therefore a pair, and no
+sample has to be generated from the model during training.
+
+### Transporting DPO to the Denoising Chain
+
+For a diffusion model @eq-dpo cannot be evaluated as it stands: it needs
+$p_\theta(\mathbf{x}_0 \mid \mathbf{c})$, the marginal likelihood that
+@sec-ch24-mdp showed to be intractable. Diffusion-DPO [@wallace2024diffusion]
+therefore moves the whole construction from the clean image to the whole
+chain $\mathbf{x}_{0:T}$, where the density does factorize
+(@eq-traj-density). Two changes are needed.
+
+First, the reward is defined on chains: a reward $R(\mathbf{c}, \mathbf{x}_{0:T})$
+whose average over the chains that end at $\mathbf{x}_0$ is the image reward,
+
+$$
+r(\mathbf{c}, \mathbf{x}_0)
+= \mathbb{E}_{p_\theta(\mathbf{x}_{1:T} \mid \mathbf{x}_0, \mathbf{c})}
+\left[ R(\mathbf{c}, \mathbf{x}_{0:T}) \right].
+$$
+
+Second, the KL term of @eq-rlhf is taken between chain distributions, giving
+the objective
+
+$$
+\max_{p_\theta}\;
+\mathbb{E}_{\mathbf{c} \sim \mathcal{D}_c,\; \mathbf{x}_{0:T} \sim p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})}
+\left[ r(\mathbf{c}, \mathbf{x}_0) \right]
+- \beta\, \mathbb{D}_{\mathrm{KL}}\!\left[ p_\theta(\mathbf{x}_{0:T} \mid \mathbf{c}) \,\Vert\, p_{\text{ref}}(\mathbf{x}_{0:T} \mid \mathbf{c}) \right].
+$$
+
+This KL is an upper bound on the KL between the image distributions: by the
+chain rule of the KL divergence,
+$\mathbb{D}_{\mathrm{KL}}[p_\theta(\mathbf{x}_{0:T}) \Vert p_{\text{ref}}(\mathbf{x}_{0:T})]
+= \mathbb{D}_{\mathrm{KL}}[p_\theta(\mathbf{x}_0) \Vert p_{\text{ref}}(\mathbf{x}_0)]
++ \mathbb{E}_{p_\theta(\mathbf{x}_0)} \mathbb{D}_{\mathrm{KL}}[p_\theta(\mathbf{x}_{1:T} \mid \mathbf{x}_0) \Vert p_{\text{ref}}(\mathbf{x}_{1:T} \mid \mathbf{x}_0)]$,
+and the second term is nonnegative. Penalizing the chain KL is therefore at
+least as strict as penalizing the image KL.
+
+The derivation of the previous two subsections now goes through with
+$\mathbf{x}_{0:T}$ in place of $\mathbf{x}_0$. The optimal chain distribution
+is the reward-tilted one,
+$p^*_\theta(\mathbf{x}_{0:T} \mid \mathbf{c}) = p_{\text{ref}}(\mathbf{x}_{0:T} \mid \mathbf{c})\, e^{R(\mathbf{c}, \mathbf{x}_{0:T})/\beta} / Z(\mathbf{c})$,
+so, as in @eq-dpo-reward,
+$R(\mathbf{c}, \mathbf{x}_{0:T}) = \beta \log \frac{p^*_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}_{0:T} \mid \mathbf{c})} + \beta \log Z(\mathbf{c})$.
+Averaging over $\mathbf{x}_{1:T} \sim p_\theta(\mathbf{x}_{1:T} \mid \mathbf{x}_0, \mathbf{c})$
+gives the image reward,
+
+$$
+r(\mathbf{c}, \mathbf{x}_0)
+= \beta\, \mathbb{E}_{p_\theta(\mathbf{x}_{1:T} \mid \mathbf{x}_0, \mathbf{c})}
+\left[ \log \frac{p^*_\theta(\mathbf{x}_{0:T} \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}_{0:T} \mid \mathbf{c})} \right]
++ \beta \log Z(\mathbf{c}).
+$$
+
+In the difference $r(\mathbf{c}, \mathbf{x}_0^w) - r(\mathbf{c}, \mathbf{x}_0^l)$
+the term $\beta \log Z(\mathbf{c})$ cancels again, and replacing $p^*_\theta$
+by $p_\theta$ inside the Bradley-Terry log-likelihood gives the path-level DPO
+loss (the prompt is dropped from the conditioning from here on):
+
+$$
+L_{\text{DPO-Diffusion}}(\theta)
+= -\mathbb{E}_{(\mathbf{x}_0^w, \mathbf{x}_0^l) \sim \mathcal{D}}
+\log \sigma\!\left( \beta\,
+\mathbb{E}_{\substack{\mathbf{x}_{1:T}^w \sim p_\theta(\mathbf{x}_{1:T}^w \mid \mathbf{x}_0^w) \\ \mathbf{x}_{1:T}^l \sim p_\theta(\mathbf{x}_{1:T}^l \mid \mathbf{x}_0^l)}}
+\left[ \log \frac{p_\theta(\mathbf{x}_{0:T}^w)}{p_{\text{ref}}(\mathbf{x}_{0:T}^w)}
+- \log \frac{p_\theta(\mathbf{x}_{0:T}^l)}{p_{\text{ref}}(\mathbf{x}_{0:T}^l)} \right]
+\right).
+$$ {#eq-path-dpo}
+
+Here $\mathcal{D}$ is the dataset of preference pairs. This loss is
+still intractable to evaluate because it requires sampling from
+$p_\theta(\mathbf{x}_{1:T}\mid\mathbf{x}_0)$, the conditional
+distribution of the denoising trajectory given its final image.
+
+### The Approximation Used
+
+Three steps lead from @eq-path-dpo to the loss that is actually trained. The
+first gives an upper bound, the second is an approximation, and the third is
+exact algebra.
+
+**Step 1: two applications of Jensen's inequality (an upper bound).** The
+function $f(y) = -\log \sigma(y)$ is convex, since
+$f''(y) = \sigma(y)(1 - \sigma(y)) > 0$, so $f(\mathbb{E}[Y]) \le \mathbb{E}[f(Y)]$
+for any random variable $Y$. Moving the expectation over $\mathbf{x}_{1:T}$
+out of $-\log\sigma$ in @eq-path-dpo therefore can only increase the loss.
+Next, the chain log-ratio splits into a sum over steps; the prior terms
+$\mathcal{N}(\mathbf{x}_T; 0, \mathbf{I})$ are identical for $p_\theta$ and
+$p_{\text{ref}}$ and cancel, so
+
+$$
+\log \frac{p_\theta(\mathbf{x}_{0:T})}{p_{\text{ref}}(\mathbf{x}_{0:T})}
+= \sum_{t=1}^{T} \log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{p_{\text{ref}}(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}
+= T\, \mathbb{E}_{t \sim \mathcal{U}(0, T)}\!\left[
+\log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{p_{\text{ref}}(\mathbf{x}_{t-1} \mid \mathbf{x}_t)} \right],
+$$
+
+where $\mathcal{U}(0, T)$ denotes a timestep drawn uniformly from
+$\{1, \ldots, T\}$. Moving this average over $t$ out of $-\log\sigma$ as well
+gives
+
+$$
+L_{\text{DPO-Diffusion}}(\theta) \le
+-\mathbb{E}_{\substack{(\mathbf{x}_0^w, \mathbf{x}_0^l) \sim \mathcal{D},\; t \sim \mathcal{U}(0, T) \\
+\mathbf{x}_{t-1,t}^w \sim p_\theta(\mathbf{x}_{t-1,t}^w \mid \mathbf{x}_0^w),\;
+\mathbf{x}_{t-1,t}^l \sim p_\theta(\mathbf{x}_{t-1,t}^l \mid \mathbf{x}_0^l)}}
+\log \sigma\!\left(
+\beta T \log \frac{p_\theta(\mathbf{x}_{t-1}^w \mid \mathbf{x}_t^w)}{p_{\text{ref}}(\mathbf{x}_{t-1}^w \mid \mathbf{x}_t^w)}
+- \beta T \log \frac{p_\theta(\mathbf{x}_{t-1}^l \mid \mathbf{x}_t^l)}{p_{\text{ref}}(\mathbf{x}_{t-1}^l \mid \mathbf{x}_t^l)}
+\right),
+$$ {#eq-dpo-jensen}
+
+where $\mathbf{x}_{t-1,t}$ is shorthand for the pair
+$(\mathbf{x}_{t-1}, \mathbf{x}_t)$. The right-hand side is an upper bound on
+$L_{\text{DPO-Diffusion}}$, rather than an equivalent objective.
+
+**Step 2: replacing the reverse process by the forward process (an
+approximation).** The bound still samples $\mathbf{x}_{t-1}, \mathbf{x}_t$
+from $p_\theta(\cdot \mid \mathbf{x}_0)$, which is intractable.
+Diffusion-DPO [@wallace2024diffusion] approximates the reverse process
+$p_\theta(\mathbf{x}_{1:T} \mid \mathbf{x}_0)$ by the forward process
+$q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)$, which can be sampled in closed form:
+$\mathbf{x}_t \sim q(\mathbf{x}_t \mid \mathbf{x}_0)$, then
+$\mathbf{x}_{t-1} \sim q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)$.
+The average over $\mathbf{x}_{t-1}$ is then taken inside $\log \sigma$, where
+each log-ratio becomes a difference of KL divergences (add and subtract
+$\log q$ inside the expectation):
+
+$$
+\mathbb{E}_{q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)}\!\left[
+\log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{p_{\text{ref}}(\mathbf{x}_{t-1} \mid \mathbf{x}_t)} \right]
+= \mathbb{D}_{\mathrm{KL}}\!\left[ q \,\Vert\, p_{\text{ref}} \right]
+- \mathbb{D}_{\mathrm{KL}}\!\left[ q \,\Vert\, p_\theta \right].
+$$
+
+This gives
+
+$$
+L(\theta) = -\mathbb{E}\,
+\log \sigma\!\Big( -\beta T \big(
+\mathbb{D}_{\mathrm{KL}}[q^w \Vert p_\theta^w] - \mathbb{D}_{\mathrm{KL}}[q^w \Vert p_{\text{ref}}^w]
+- \mathbb{D}_{\mathrm{KL}}[q^l \Vert p_\theta^l] + \mathbb{D}_{\mathrm{KL}}[q^l \Vert p_{\text{ref}}^l]
+\big) \Big),
+$$ {#eq-dpo-kl}
+
+with $q^w = q(\mathbf{x}_{t-1}^w \mid \mathbf{x}_t^w, \mathbf{x}_0^w)$,
+$p_\theta^w = p_\theta(\mathbf{x}_{t-1}^w \mid \mathbf{x}_t^w)$, and likewise
+for $p_{\text{ref}}$ and the losing sample; the outer expectation is over the
+pair, $t$, and $\mathbf{x}_t^w, \mathbf{x}_t^l$ drawn from $q$. Two remarks.
+The accuracy of this approximation depends on how closely
+$q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)$ approximates
+$p_\theta(\mathbf{x}_{1:T} \mid \mathbf{x}_0)$. And taking the
+$\mathbf{x}_{t-1}$-average inside the convex function $-\log\sigma$ is
+Jensen's inequality in the opposite direction from Step 1, so @eq-dpo-kl is
+an approximation of the bound @eq-dpo-jensen, not itself an upper bound on
+$L_{\text{DPO-Diffusion}}$.
+
+**Step 3: Gaussian KL divergences (exact).** All distributions in
+@eq-dpo-kl are Gaussian. Write the forward process as
+$\mathbf{x}_t = \alpha_t \mathbf{x}_0 + \sigma_t \boldsymbol{\epsilon}$ with
+$\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})$ (here $\sigma_t$ is
+the forward noise level, not the reverse-step standard deviation of
+@eq-denoise-step, which we call $s_t$ in this subsection). Then
+$q = \mathcal{N}(\tilde{\mu}_t, \tilde{s}_t^2 \mathbf{I})$,
+$p_\theta = \mathcal{N}(\mu_\theta, s_t^2 \mathbf{I})$ and
+$p_{\text{ref}} = \mathcal{N}(\mu_{\text{ref}}, s_t^2 \mathbf{I})$, with the
+same fixed $s_t$ for both models. For non-degenerate Gaussians in $d$ dimensions,
+
+$$
+\mathbb{D}_{\mathrm{KL}}\!\left[ q \,\Vert\, p_\theta \right]
+= \frac{1}{2} \left( \frac{d\, \tilde{s}_t^2}{s_t^2} - d + d \log \frac{s_t^2}{\tilde{s}_t^2}
++ \frac{\lVert \tilde{\mu}_t - \mu_\theta \rVert^2}{s_t^2} \right).
+$$
+
+The first three terms are the same for $p_\theta$ and $p_{\text{ref}}$ and
+cancel in the differences of @eq-dpo-kl. For $t=1$, the forward posterior
+is degenerate, so the reconstruction log-likelihood difference is used
+instead of the KL divergence difference. Under the noise-prediction
+parameterization, the posterior mean and the model mean are the same affine
+function of $\mathbf{x}_t$ and of a noise vector --- the true
+$\boldsymbol{\epsilon}$ for $\tilde{\mu}_t$ and the prediction
+$\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$ for $\mu_\theta$ --- so
+$\tilde{\mu}_t - \mu_\theta = \kappa_t\, (\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t) - \boldsymbol{\epsilon})$
+with a coefficient $\kappa_t$ fixed by the noise schedule. Hence
+
+$$
+\mathbb{D}_{\mathrm{KL}}[q \Vert p_\theta] - \mathbb{D}_{\mathrm{KL}}[q \Vert p_{\text{ref}}]
+= \frac{\kappa_t^2}{2 s_t^2} \left(
+\lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t) \rVert_2^2
+- \lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon}_{\text{ref}}(\mathbf{x}_t, t) \rVert_2^2 \right),
+$$
+
+and substituting into @eq-dpo-kl gives the training loss of Diffusion-DPO
+[@wallace2024diffusion]:
+
+$$
+\begin{aligned}
+L(\theta) = -\mathbb{E}_{\substack{(\mathbf{x}_0^w, \mathbf{x}_0^l) \sim \mathcal{D},\; t \sim \mathcal{U}(0, T) \\
+\mathbf{x}_t^w \sim q(\mathbf{x}_t^w \mid \mathbf{x}_0^w),\; \mathbf{x}_t^l \sim q(\mathbf{x}_t^l \mid \mathbf{x}_0^l)}}
+\log \sigma\Big( -\beta T \omega(\lambda_t) \big(
+&\lVert \boldsymbol{\epsilon}^w - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t^w, t) \rVert_2^2
+- \lVert \boldsymbol{\epsilon}^w - \boldsymbol{\epsilon}_{\text{ref}}(\mathbf{x}_t^w, t) \rVert_2^2 \\
+&- \left( \lVert \boldsymbol{\epsilon}^l - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t^l, t) \rVert_2^2
+- \lVert \boldsymbol{\epsilon}^l - \boldsymbol{\epsilon}_{\text{ref}}(\mathbf{x}_t^l, t) \rVert_2^2 \right) \big) \Big).
+\end{aligned}
+$$ {#eq-dpo-final}
+
+Here $\boldsymbol{\epsilon}^w, \boldsymbol{\epsilon}^l$ are the noises used to
+form $\mathbf{x}_t^w, \mathbf{x}_t^l$, $\lambda_t = \alpha_t^2 / \sigma_t^2$
+is the signal-to-noise ratio, and $\omega(\lambda_t)$ is a weighting function
+that absorbs $\kappa_t^2 / (2 s_t^2)$; in practice it is taken constant and
+$T$ is folded into $\beta$ [@wallace2024diffusion].
+
+### Why the Loss Is Stable
+
+Write
+$\Delta^w = \lVert \boldsymbol{\epsilon}^w - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t^w, t) \rVert^2 - \lVert \boldsymbol{\epsilon}^w - \boldsymbol{\epsilon}_{\text{ref}}(\mathbf{x}_t^w, t) \rVert^2$
+for how much worse the model denoises the winning sample than the reference
+does, $\Delta^l$ likewise, $k = \beta T \omega(\lambda_t)$, and
+$z = -k (\Delta^w - \Delta^l)$, so the loss of one pair is $-\log\sigma(z)$.
+Since $\frac{d}{dz}(-\log\sigma(z)) = -(1 - \sigma(z))$ and the reference
+terms do not depend on $\theta$,
+
+$$
+\nabla_\theta L = k\, (1 - \sigma(z)) \left(
+\nabla_\theta \lVert \boldsymbol{\epsilon}^w - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t^w, t) \rVert^2
+- \nabla_\theta \lVert \boldsymbol{\epsilon}^l - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t^l, t) \rVert^2 \right).
+$$
+
+The gradient encourages a decrease in the denoising error of the winning
+sample and an increase in that of the losing sample, so the model learns
+to improve more at denoising $\mathbf{x}_t^w$ than $\mathbf{x}_t^l$
+[@wallace2024diffusion]. The factor
+$1 - \sigma(z)$ shrinks toward zero as a pair becomes ranked correctly by a
+wider margin, so pairs that are already well separated contribute little and
+the losing error is not pushed up at full strength indefinitely.
+
+**A numerical illustration.** Take $k = \beta T \omega(\lambda_t) = 1$, and
+suppose the model and reference squared denoising errors give
+$\Delta^w = 0.3 - 0.5 = -0.2$ (the model denoises the winner better than the
+reference does) and $\Delta^l = 0.8 - 0.6 = 0.2$ (it denoises the loser
+worse). Then $z = -k(\Delta^w - \Delta^l) = 0.4$ and the pair loss is
+$-\log\sigma(0.4) \approx 0.513$, below the neutral value $\log 2 \approx 0.693$
+of an unranked pair. The pair is already ordered correctly, so the factor
+$1 - \sigma(0.4) \approx 0.40$ keeps improving the margin but at reduced
+strength.
+
+```{.python}
+import math
+z = -((0.3 - 0.5) - (0.8 - 0.6))     # -(Delta^w - Delta^l) with k = 1
+print(math.log1p(math.exp(-z)))      # -log sigma(z) = 0.513 < log 2 = 0.693
+```
+
+Every quantity inside the loss is a denoising mean-squared error, the same L2
+regression used to pre-train the model --- denoising score matching for
+diffusion and the L2 loss of flow matching --- and nothing requires sampling
+from the model or evaluating an exponentiated density ratio as in
+@eq-ddpo-is. The outer $-\log\sigma$ makes the loss not exactly a regression,
+but it only reweights pairs through $1 - \sigma(z)$. The alignment objective therefore stays close to the regression used in
+pre-training, which helps explain the training stability of Diffusion-DPO.
+
+### Training and Results
+
+Training needs only a fixed dataset of preference pairs. Diffusion-DPO uses
+Pick-a-Pic v2: 851,293 pairs over 58,960 unique prompts, with the prompts and
+preferences collected from users of the Pick-a-Pic web application, who chose
+between two images generated by SDXL-beta and Dreamlike (a fine-tuned SD1.5)
+[@wallace2024diffusion]. Stable Diffusion 1.5 and SDXL-1.0 base are
+fine-tuned with $\beta = 2000$ and $\beta = 5000$ respectively. In human
+evaluation on PartiPrompts, DPO-SDXL is preferred over SDXL 70.0% of the time
+for general preference, with similar win rates for visual appeal and prompt
+alignment, and 64.7% of the time on the HPSv2 prompts
+[@wallace2024diffusion]. @fig-dpo-results shows qualitative comparisons on
+the same prompts.
+
+![Generations of SDXL (top row) and of SDXL fine-tuned with Diffusion-DPO
+(bottom row); each column is one prompt. They illustrate the kind of
+difference behind the human-evaluation results above, where DPO-SDXL was
+preferred in 70.0% of comparisons on PartiPrompts. Reproduced from
+[@wallace2024diffusion].](figures/lec23/chaehyun1-fig6-dpo-results.png){#fig-dpo-results width=100%}
+
+The same property that makes Diffusion-DPO stable is also its limitation. It
+is an **offline** algorithm: the pairs are collected once, and the model never
+learns from its own samples. In Pick-a-Pic the images were not even generated
+by the model being fine-tuned, and as fine-tuning proceeds the model's own
+images can differ further from those in the dataset, so the fixed pairs say
+less about its current behaviour. The authors point to online learning as a
+direction for further gains [@wallace2024diffusion]. Online RL, which learns
+from the model's own rollouts during training, addresses exactly this.
+
+## DanceGRPO: Group-Relative Optimization for Diffusion and Flow Models {#sec-dancegrpo}
+
+### Why Return to Online RL
+
+Applying PPO-type online RL to visual generation introduces two difficulties.
+First, the probability ratio is numerically sensitive: by @eq-logprob it is
+computed as
+
+$$
+\rho_t(\theta)
+= \exp\!\left(
+\frac{\lVert \mathbf{x}_{t-1} - \mu_{\theta_{\text{old}}} \rVert^2
+- \lVert \mathbf{x}_{t-1} - \mu_\theta \rVert^2}{2 \sigma_t^2}
+\right),
+$$
+
+an exponential of a difference of squared distances divided by $\sigma_t^2$,
+so at small $\sigma_t$ a small change of $\mu_\theta$ changes $\rho_t$ by a
+large factor. Second, the reward arrives only on the final image, while PPO
+wants an advantage at every denoising step. DanceGRPO [@xue2025dancegrpo] also
+reports that earlier methods such as DDPO become unstable beyond small prompt
+sets (fewer than about 100 prompts), and that they do not fit rectified-flow
+models, whose ODE sampler has no randomness to explore with. DanceGRPO brings
+GRPO [@coqls1229-shao2024deepseekmath] to visual generation, for diffusion and
+rectified-flow models alike, and addresses the instability and the
+rectified-flow problem. The second difficulty remains: as shown below, every
+denoising step of a trajectory still receives the same advantage.
+
+### The MDP and Stochastic Rollouts
+
+The MDP is that of @def-denoising-mdp, written for latents $\mathbf{z}_t$: the
+state is $(\mathbf{c}, t, \mathbf{z}_t)$, the action is $\mathbf{z}_{t-1}$,
+and the reward $r(\mathbf{z}_0, \mathbf{c})$ is given only at $t = 0$
+[@xue2025dancegrpo].
+
+For a rectified flow, $\mathbf{z}_t = (1 - t)\mathbf{x} + t\boldsymbol{\epsilon}$
+with $t \in [0, 1]$, so $t = 0$ is data and $t = 1$ is noise, and sampling
+integrates the ODE $d\mathbf{z}_t = \mathbf{u}_t\, dt$ from $t = 1$ down to
+$t = 0$ with the learned velocity $\mathbf{u}_t$. In practice this interval
+is discretized into $T$ steps, and in the MDP $\mathbf{z}_{t-1}$ denotes the
+latent at the next, smaller grid time. The ODE sampler is deterministic, so by
+the argument at the end of @sec-ch24-mdp it gives no policy density. DanceGRPO
+samples instead with the stochastic differential equation
+
+$$
+d\mathbf{z}_t = \left( \mathbf{u}_t - \tfrac{1}{2} \varepsilon_t^2 \nabla \log p_t(\mathbf{z}_t) \right) dt
++ \varepsilon_t\, d\mathbf{w},
+$$ {#eq-rf-sde}
+
+integrated in the same direction, so $dt < 0$. Here $p_t$ is the marginal
+density of $\mathbf{z}_t$, $\nabla \log p_t$ its score (for a rectified flow
+it can be computed from the velocity $\mathbf{u}_t$), $\mathbf{w}$ is a
+standard Wiener process, and $\varepsilon_t \ge 0$ sets the amount of
+injected noise (it is unrelated to the clip range $\epsilon$ below);
+$\varepsilon_t = 0$ recovers the ODE. With the exact score and continuous-time dynamics, this SDE has the
+same marginal distributions $p_t$ as the ODE, regardless of the
+choice of $\varepsilon_t$. This is shown in @sec-flowgrpo. An analogous SDE is used for diffusion models
+[@xue2025dancegrpo].
+
+A step of size $\Delta t > 0$ from $t$ to $t - \Delta t$ with the
+Euler-Maruyama scheme is
+
+$$
+\mathbf{z}_{t - \Delta t} = \mathbf{z}_t
+- \left( \mathbf{u}_t - \tfrac{1}{2} \varepsilon_t^2 \nabla \log p_t(\mathbf{z}_t) \right) \Delta t
++ \varepsilon_t \sqrt{\Delta t}\, \boldsymbol{\xi},
+\qquad \boldsymbol{\xi} \sim \mathcal{N}(0, \mathbf{I}),
+$$
+
+so each step with $\varepsilon_t > 0$ is again a Gaussian policy with mean
+$\mathbf{z}_t - (\mathbf{u}_t - \frac{1}{2}\varepsilon_t^2 \nabla \log p_t)\Delta t$
+and covariance $\varepsilon_t^2 \Delta t\, \mathbf{I}$, computed from the
+model's velocity. Its log-density and the ratio $\rho_t$ therefore have the
+same form as @eq-logprob, with $\sigma_t$ replaced by
+$\varepsilon_t \sqrt{\Delta t}$, which is all the policy-gradient machinery
+needs.
+
+### The Group-Relative Objective
+
+For each prompt $\mathbf{c}$, DanceGRPO samples a group of $G$ trajectories
+$\{\mathbf{o}_i\}_{i=1}^{G}$ from the old policy, all starting from the
+**same** initial noise, and scores each final image with the reward model,
+$r_i$. We write $\mathbf{s}_{t,i}$ and $\mathbf{a}_{t,i}$ for the state and
+action at step $t$ of trajectory $i$. The advantage of trajectory $i$ is its
+reward standardized within the group,
+
+$$
+A_i = \frac{r_i - \mathrm{mean}(\{r_1, r_2, \ldots, r_G\})}{\mathrm{std}(\{r_1, r_2, \ldots, r_G\})},
+$$ {#eq-group-adv}
+
+and the policy maximizes the clipped objective
+
+$$
+\mathcal{J}(\theta) = \mathbb{E}_{\substack{\{\mathbf{o}_i\}_{i=1}^{G} \sim \pi_{\theta_{\text{old}}}(\cdot \mid \mathbf{c}) \\
+\mathbf{a}_{t,i} \sim \pi_{\theta_{\text{old}}}(\cdot \mid \mathbf{s}_{t,i})}}
+\left[ \frac{1}{G} \sum_{i=1}^{G} \frac{1}{T} \sum_{t=1}^{T}
+\min\!\left( \rho_{t,i} A_i,\;
+\operatorname{clip}(\rho_{t,i}, 1 - \epsilon, 1 + \epsilon) A_i \right) \right],
+$$ {#eq-dance-obj}
+
+where
+$\rho_{t,i} = \pi_\theta(\mathbf{a}_{t,i} \mid \mathbf{s}_{t,i}) / \pi_{\theta_{\text{old}}}(\mathbf{a}_{t,i} \mid \mathbf{s}_{t,i})$
+is the per-step probability ratio.
+
+**A numerical illustration.** Take one prompt with a group of three samples
+whose rewards are $(0.2, 0.5, 0.8)$. Their mean is $0.5$ and population
+standard deviation $\sqrt{0.06} \approx 0.2449$, so by @eq-group-adv the
+advantages are $A_i \approx (-1.2247,\, 0,\, 1.2247)$. Suppose the per-step
+ratios at some step are $\rho_{t,i} = (0.7, 1.0, 1.3)$ and the clip range is
+$\epsilon = 0.2$. In @eq-dance-obj the first and third samples have already
+crossed the favourable clip threshold: for sample 1,
+$\min(0.7 \cdot (-1.2247),\, 0.8 \cdot (-1.2247)) = -0.9798$, and for sample 3,
+$\min(1.3 \cdot 1.2247,\, 1.2 \cdot 1.2247) = 1.4697$, while the middle sample
+contributes zero. The mean clipped surrogate is $\approx 0.1633$, and lowering
+$\rho_{t,1}$ below $0.8$ or raising $\rho_{t,3}$ above $1.2$ gives no further
+gradient for these two samples --- the clip has frozen them.
+
+```{.python}
+import math
+rewards = [0.2, 0.5, 0.8]
+mean = sum(rewards) / len(rewards)
+std = math.sqrt(sum((r - mean) ** 2 for r in rewards) / len(rewards))
+adv = [(r - mean) / std for r in rewards]            # group-relative advantages
+ratios = [0.7, 1.0, 1.3]
+terms = [min(a * rho, a * max(0.8, min(1.2, rho)))   # clip range epsilon = 0.2
+         for a, rho in zip(adv, ratios)]
+print(adv, sum(terms) / 3)
+```
+
+Compared with PPO, the learned critic is gone: as in GRPO for language models,
+the value function is replaced by the group statistics. Compared with DDPO's
+clipped objective @eq-ddpo-clip the structure is the same; what changes is how
+the advantage is formed. DDPO standardizes with running statistics of past
+rewards for the prompt, while DanceGRPO uses the $G$ samples of the current
+group, which share their initial noise. The KL penalty to the reference model
+of GRPO is dropped; the authors observed little difference without it
+[@xue2025dancegrpo].
+
+Three properties of @eq-group-adv follow directly from the definition.
+
+1. **Zero mean and unit spread.** When the group reward variance is nonzero, the advantages sum to zero
+   and have standard deviation one, so every prompt contributes on the same
+   advantage scale, whether its rewards are all high or all low.
+2. **Invariance to the scale of the reward.** If every reward is transformed
+   as $r_i \mapsto a r_i + b$ with $a > 0$, the mean becomes
+   $a\,\mathrm{mean} + b$ and the standard deviation $a\,\mathrm{std}$, so
+   $A_i$ is unchanged. This is what allows several rewards to be combined: with
+   $K$ reward models DanceGRPO standardizes each one separately and sums,
+   $A_i = \sum_{k=1}^{K} (r_i^k - \mu_k)/\sigma_k$, with $\mu_k, \sigma_k$ the
+   group mean and standard deviation of reward $k$ [@xue2025dancegrpo].
+3. **The same advantage for every step.** $A_i$ does not depend on $t$, so
+   the credit assignment problem of @eq-credit remains: all steps of a
+   trajectory share one number. What the shared initial noise does change is
+   the baseline. Because all $G$ trajectories start from the same state
+   $(\mathbf{c}, T, \mathbf{z}_T)$, the group mean is a Monte Carlo estimate of
+   the value of that initial state, not just an average over prompts, which
+   reduces the baseline-error term of @eq-credit at the first step. The paper also
+   reports that independent initial noise within a group led to reward hacking
+   and unstable training on HunyuanVideo [@xue2025dancegrpo].
+
+To save compute, each iteration optimizes @eq-dance-obj on a random 60 percent
+of the timesteps of each trajectory; in the authors' ablation, the early,
+high-noise steps matter most, but training on them alone gives worse results
+[@xue2025dancegrpo].
+
+
+### Results
+
+@fig-dancegrpo-results shows DanceGRPO on both kinds of model. The top row
+plots the aesthetic reward (HPS-v2.1) during training on Stable Diffusion, FLUX.1-dev and HunyuanVideo-T2I: the
+reward rises steadily in all three, both when HPS is the only reward (blue)
+and when it is combined with the CLIP score (orange). With HPS alone the
+reward ends higher on Stable Diffusion and FLUX.1-dev and similar on
+HunyuanVideo-T2I.
+
+The bottom row shows what that higher score costs. For the prompt "A photo of
+cup", the model trained on HPS alone produces an unnatural ("oily") image, a
+heavily decorated glass of tea, while the model trained on HPS and CLIP
+together keeps a natural-looking cup. Adding CLIP lowers the HPS score but
+keeps the images natural and raises the CLIP score [@xue2025dancegrpo]. We
+read this as an instance of reward over-optimization, one of the failure
+modes discussed in @sec-failure: a higher score from a learned reward model is not the
+same as a better image.
+
+![DanceGRPO results. Top: the HPS-v2.1 reward during training on three base
+models, with HPS alone (blue) and with HPS and CLIP (orange). Bottom: the
+original image, the result of optimizing HPS alone, and the result of
+optimizing HPS and CLIP together, for the prompt "A photo of cup". The
+single-reward model scores higher on its own metric but produces a less
+natural image. Combined from two figures of
+[@xue2025dancegrpo].](figures/lec23/chaehyun1-fig7-dancegrpo-results.png){#fig-dancegrpo-results width=100%}
+
+
+## FlowGRPO: Stochastic Rollouts for Flow Matching {#sec-flowgrpo}
+
+FlowGRPO [@liu2026flow] applies online RL with GRPO to flow-matching models.
+Its key step is to turn the deterministic sampler of a flow model
+into a stochastic one while preserving its marginal distributions. We keep the notation of @sec-dancegrpo; the paper writes
+$\mathbf{x}_t$, $v_\theta$ and $\sigma_t$ for $\mathbf{z}_t$, $\mathbf{u}_\theta$
+and $\varepsilon_t$.
+
+### The Flow-Matching Setting
+
+A rectified flow interpolates linearly between a data sample $\mathbf{x}$ and
+Gaussian noise $\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})$,
+
+$$
+\mathbf{z}_t = (1 - t)\, \mathbf{x} + t\, \boldsymbol{\epsilon}, \qquad t \in [0, 1],
+$$ {#eq-fm-interp}
+
+so $t = 0$ is data and $t = 1$ is noise. The network $\mathbf{u}_\theta$ is
+trained to predict the velocity $\boldsymbol{\epsilon} - \mathbf{x}$ of this
+path by L2 regression,
+
+$$
+\mathcal{L}(\theta) = \mathbb{E}_{t, \mathbf{x}, \boldsymbol{\epsilon}}
+\left[ \lVert (\boldsymbol{\epsilon} - \mathbf{x}) - \mathbf{u}_\theta(\mathbf{z}_t, t) \rVert^2 \right],
+$$
+
+whose minimizer is the conditional mean
+$\mathbf{u}_t(\mathbf{z}) = \mathbb{E}[\boldsymbol{\epsilon} - \mathbf{x} \mid \mathbf{z}_t = \mathbf{z}]$.
+Samples are generated by integrating the ODE
+$d\mathbf{z}_t = \mathbf{u}_\theta(\mathbf{z}_t, t)\, dt$ from $t = 1$ down to
+$t = 0$. Each step of this sampler is a deterministic map, so it defines no
+policy density, and GRPO has no probability ratio to compute and no randomness
+to explore with (the argument at the end of @sec-ch24-mdp).
+
+### The SDE Conversion
+
+The fix is to sample with an SDE that has the same marginal distributions
+$p_t$ as the ODE, so that the rollouts are random but the model still
+generates the same images on average. For any noise scale $\varepsilon_t \ge 0$,
+the reverse-time SDE
+
+$$
+d\mathbf{z}_t = \left( \mathbf{u}_t(\mathbf{z}_t) - \tfrac{1}{2} \varepsilon_t^2 \nabla \log p_t(\mathbf{z}_t) \right) dt
++ \varepsilon_t\, d\mathbf{w}, \qquad dt < 0,
+$$ {#eq-fg-sde}
+
+has this property; it is the SDE @eq-rf-sde used by DanceGRPO.
+
+*Why the marginals are preserved.* Run time forward from data to noise. The
+ODE marginals satisfy the continuity equation
+$\partial_t p_t = -\nabla \cdot (p_t \mathbf{u}_t)$. The time reversal of
+@eq-fg-sde is the forward SDE with drift
+$\mathbf{u}_t + \frac{1}{2}\varepsilon_t^2 \nabla \log p_t$ and the same noise,
+whose Fokker-Planck equation is
+
+$$
+\partial_t p_t
+= -\nabla \cdot \left( p_t \mathbf{u}_t \right)
+- \tfrac{1}{2} \varepsilon_t^2\, \nabla \cdot \left( p_t \nabla \log p_t \right)
++ \tfrac{1}{2} \varepsilon_t^2\, \Delta p_t .
+$$
+
+Since $p_t \nabla \log p_t = \nabla p_t$, the second term equals
+$-\frac{1}{2}\varepsilon_t^2 \Delta p_t$ and cancels the third, leaving the
+ODE's continuity equation. Both processes start from the same distribution, so
+their marginals agree at every $t$, for every choice of $\varepsilon_t$. This
+holds with the exact velocity and score in continuous time; with a learned
+velocity and finite steps it holds approximately.
+
+*The score from the velocity.* @eq-fg-sde needs $\nabla \log p_t$, which a
+flow model does not output, but for the linear interpolation @eq-fm-interp it
+follows from the velocity. Write $\hat{\mathbf{x}} = \mathbb{E}[\mathbf{x} \mid \mathbf{z}_t]$
+and $\hat{\boldsymbol{\epsilon}} = \mathbb{E}[\boldsymbol{\epsilon} \mid \mathbf{z}_t]$.
+Taking conditional expectations of @eq-fm-interp and of the velocity gives
+$\mathbf{z}_t = (1 - t)\hat{\mathbf{x}} + t \hat{\boldsymbol{\epsilon}}$ and
+$\mathbf{u}_t = \hat{\boldsymbol{\epsilon}} - \hat{\mathbf{x}}$, hence
+$\hat{\boldsymbol{\epsilon}} = \mathbf{z}_t + (1 - t)\mathbf{u}_t$. Given
+$\mathbf{x}$, $\mathbf{z}_t$ is Gaussian with mean $(1 - t)\mathbf{x}$ and
+covariance $t^2 \mathbf{I}$, so Tweedie's formula gives
+$\nabla \log p_t(\mathbf{z}_t) = -\hat{\boldsymbol{\epsilon}} / t$, that is
+
+$$
+\nabla \log p_t(\mathbf{z})
+= -\frac{\mathbf{z} + (1 - t)\, \mathbf{u}_t(\mathbf{z})}{t}.
+$$ {#eq-score-velocity}
+
+Substituting into @eq-fg-sde gives the SDE that FlowGRPO samples with,
+
+$$
+d\mathbf{z}_t = \left( \mathbf{u}_\theta(\mathbf{z}_t, t)
++ \frac{\varepsilon_t^2}{2t} \left( \mathbf{z}_t + (1 - t)\, \mathbf{u}_\theta(\mathbf{z}_t, t) \right) \right) dt
++ \varepsilon_t\, d\mathbf{w},
+$$ {#eq-flowgrpo-sde}
+
+which uses only the network's velocity. FlowGRPO sets
+$\varepsilon_t = a \sqrt{t / (1 - t)}$ for $0 < t < 1$, with $a$ a
+hyperparameter that controls the noise level [@liu2026flow].
+
+### Stochastic Rollouts
+
+A step of size $\Delta t > 0$ from $t$ to $t - \Delta t$ with the
+Euler-Maruyama scheme is
+
+$$
+\mathbf{z}_{t - \Delta t} = \mathbf{z}_t
+- \left( \mathbf{u}_\theta + \frac{\varepsilon_t^2}{2t} \left( \mathbf{z}_t + (1 - t)\, \mathbf{u}_\theta \right) \right) \Delta t
++ \varepsilon_t \sqrt{\Delta t}\, \boldsymbol{\xi},
+\qquad \boldsymbol{\xi} \sim \mathcal{N}(0, \mathbf{I}),
+$$
+
+with $\mathbf{u}_\theta = \mathbf{u}_\theta(\mathbf{z}_t, t)$. Each step with $\varepsilon_t > 0$ is
+therefore an isotropic Gaussian policy with covariance
+$\varepsilon_t^2 \Delta t\, \mathbf{I}$, so its log-density, the ratio
+$\rho_t$ and the KL divergence to the reference policy are all in closed form,
+as in @eq-logprob. With these rollouts FlowGRPO trains with the group-relative
+objective of @sec-dancegrpo plus a KL penalty to the reference model. To save
+compute it uses 10 denoising steps during training and the default 40 at
+inference; on SD3.5-M this raises GenEval accuracy from 0.63 to 0.95
+[@liu2026flow].
+
+
+## Adjoint Matching: Fine-Tuning as Stochastic Optimal Control {#sec-adjoint}
+
+DDPO and GRPO-type methods use only the final reward. Estimating a
+timestep-specific value or advantage function could improve credit
+assignment, but is difficult for noisy intermediate states (@eq-credit). Adjoint matching
+[@domingoenrich2025adjoint] takes a different route. It poses fine-tuning as
+the stochastic optimal control problem met in @sec-diffusion-dpo and computes a
+per-step training signal, the adjoint state, by solving one additional
+ordinary differential equation backward along each sampled trajectory.
+
+As in @sec-diffusion-dpo, time runs from noise at $t = 0$ to data at
+$t = 1$. We write the drift $b_t(\mathbf{x})$ and diffusion coefficient
+$\sigma_t$ of @sec-diffusion-dpo as $b(\mathbf{x}, t)$ and $\sigma(t)$, and
+the control $\alpha_t$ as $u$.
+
+### Fine-Tuning as Optimal Control
+
+The pre-trained model is a generative SDE from noise to data,
+
+$$
+d\mathbf{X}_t = b(\mathbf{X}_t, t)\, dt + \sigma(t)\, d\mathbf{W}_t,
+\qquad \mathbf{X}_0 \sim p_0, \qquad \mathbf{X}_1 \sim p^{\text{base}},
+$$
+
+where $\mathbf{W}_t$ is a Brownian motion and $p_0$ the noise
+distribution. Fine-tuning adds a control $u$, the new network, to its drift:
+
+$$
+d\mathbf{X}^u_t = \left( b(\mathbf{X}^u_t, t) + \sigma(t)\, u(\mathbf{X}^u_t, t) \right) dt + \sigma(t)\, d\mathbf{W}_t .
+$$
+
+The objective asks for a high reward on the final sample without drifting far
+from the base model,
+
+$$
+\min_u\; \mathbb{E}\left[ \int_0^1 \tfrac{1}{2} \lVert u(\mathbf{X}^u_t, t) \rVert^2 dt
+- r(\mathbf{X}^u_1) \right],
+$$ {#eq-am-objective}
+
+where, by the Girsanov theorem, the control energy is exactly the KL
+divergence between the path distribution of the controlled process and that of
+the base process: the KL penalty of RLHF and PPO. The paper states the problem
+with a general running cost $f(\mathbf{x}, t)$ and terminal cost
+$g(\mathbf{x})$; reward fine-tuning is the case $f = 0$, $g = -r$. This $g$ is
+a cost, the negative of the terminal reward $g = r/\beta$ of
+@sec-diffusion-dpo, so the reward $r$ in @eq-am-objective already carries the
+factor $1/\beta$ of @eq-rlhf.
+
+The noise schedule matters. The fine-tuned model is guaranteed to sample
+$p^*(\mathbf{x}) \propto p^{\text{base}}(\mathbf{x})\, e^{r(\mathbf{x})}$ when
+the schedule is memoryless, that is, if $\mathbf{X}_0$ and
+$\mathbf{X}_1$ are independent under the base process. As noted in
+@sec-diffusion-dpo, the control leaves the initial distribution fixed;
+without independence the result is tilted by an extra factor that depends on
+$\mathbf{X}_0$. Fine-tuning must therefore use the memoryless schedule, after
+which the fine-tuned model can be sampled with any schedule, including the
+deterministic one $\sigma = 0$ [@domingoenrich2025adjoint].
+
+### The Optimal Control
+
+The cost-to-go (the negative of the value) from state $\mathbf{x}$ at time $t$
+is
+
+$$
+V(\mathbf{x}, t) = \min_u\; \mathbb{E}\left[ \int_t^1 \tfrac{1}{2} \lVert u \rVert^2 ds
+- r(\mathbf{X}^u_1) \,\Big|\, \mathbf{X}_t = \mathbf{x} \right].
+$$
+
+For this KL-regularized problem the minimum has a closed form. Being the
+negative of the value function of RL, $V$ satisfies the continuous-time
+analogue of its Bellman recursion, the Hamilton-Jacobi-Bellman (HJB) equation
+
+$$
+0 = \partial_t V + \min_u \left\{ \tfrac{1}{2} \lVert u \rVert^2
++ (b + \sigma u)^\top \nabla_{\mathbf{x}} V
++ \tfrac{1}{2} \operatorname{tr}\!\left( \sigma \sigma^\top \nabla_{\mathbf{x}}^2 V \right) \right\},
+\qquad V(\mathbf{x}, 1) = -r(\mathbf{x}).
+$$ {#eq-am-hjb}
+
+The term in braces is a quadratic in $u$, minimized at
+$u^* = -\sigma^\top \nabla_{\mathbf{x}} V$ (this is @eq-am-control). Substituting
+that minimum back removes the control and leaves a PDE for $V$ with a nonlinear
+quadratic term,
+
+$$
+\partial_t V + b^\top \nabla_{\mathbf{x}} V
++ \tfrac{1}{2} \operatorname{tr}\!\left( \sigma \sigma^\top \nabla_{\mathbf{x}}^2 V \right)
+- \tfrac{1}{2} \lVert \sigma^\top \nabla_{\mathbf{x}} V \rVert^2 = 0 .
+$$
+
+The transform $h = e^{-V}$ linearizes it: with $\nabla h = -h \nabla V$ and
+$\nabla^2 h = h (\nabla V \nabla V^\top - \nabla^2 V)$ the quadratic term
+cancels, leaving the linear backward equation
+
+$$
+\partial_t h + b^\top \nabla_{\mathbf{x}} h
++ \tfrac{1}{2} \operatorname{tr}\!\left( \sigma \sigma^\top \nabla_{\mathbf{x}}^2 h \right) = 0,
+\qquad h(\mathbf{x}, 1) = e^{r(\mathbf{x})} .
+$$
+
+By the Feynman-Kac formula its solution is the base-process expectation
+$h(\mathbf{x}, t) = \mathbb{E}_{\text{base}}[ e^{r(\mathbf{X}_1)} \mid \mathbf{X}_t = \mathbf{x} ]$,
+so $V = -\log h$ gives the closed form
+
+$$
+V(\mathbf{x}, t) = -\log \mathbb{E}_{\text{base}}\left[ e^{r(\mathbf{X}_1)} \mid \mathbf{X}_t = \mathbf{x} \right].
+$$ {#eq-am-value}
+
+The same closed form follows from the argument that gave @eq-rlhf-opt, applied
+to the paths that start at $\mathbf{x}$ at time $t$: the minimum of a KL
+divergence minus an expected reward is minus the log of the normalizing
+constant. Written with this $V$, the HJB minimizer is the optimal control,
+
+$$
+u^*(\mathbf{x}, t) = -\sigma(t)^\top \nabla_{\mathbf{x}} V(\mathbf{x}, t)
+= \sigma(t)^\top \nabla_{\mathbf{x}} \log \mathbb{E}_{\text{base}}\left[ e^{r(\mathbf{X}_1)} \mid \mathbf{X}_t = \mathbf{x} \right].
+$$ {#eq-am-control}
+
+The optimal control moves downhill on the cost-to-go: it steers $\mathbf{x}$
+toward states whose base-model continuations end in high reward, a
+reward-guided score much like classifier guidance. The difficulty is that
+$\nabla_{\mathbf{x}} V$ requires an expectation over all future trajectories
+from $\mathbf{x}$, so it must be estimated from single sampled trajectories.
+
+### The Adjoint State and the Loss
+
+The adjoint is the gradient of the remaining cost along **one** sampled
+trajectory,
+
+$$
+a(t; \mathbf{X}, u) = \nabla_{\mathbf{X}_t} \left( \int_t^1 \tfrac{1}{2} \lVert u(\mathbf{X}_s, s) \rVert^2 ds
+- r(\mathbf{X}_1) \right),
+\qquad
+\mathbb{E}\left[ a(t; \mathbf{X}, u^*) \mid \mathbf{X}_t = \mathbf{x} \right] = \nabla_{\mathbf{x}} V(\mathbf{x}, t).
+$$
+
+Under the optimal control $u^*$, a single adjoint is a noisy estimate
+of $\nabla_{\mathbf{x}} V$, but its conditional mean is exact, just as the sampled return of a trajectory is a
+noisy estimate of the action value in the policy gradient (@eq-credit). It is
+computed backward from $t = 1$ by the chain rule, a continuous-time
+backpropagation:
+
+$$
+\frac{d}{dt} a(t) = -\left[ a(t)^\top \nabla_{\mathbf{X}_t} (b + \sigma u)(\mathbf{X}_t, t)
++ \nabla_{\mathbf{X}_t} \tfrac{1}{2} \lVert u(\mathbf{X}_t, t) \rVert^2 \right],
+\qquad a(1) = -\nabla r(\mathbf{X}_1).
+$$ {#eq-adjoint-ode}
+
+This is the small-step limit of a discrete backward recursion. Over a forward
+step of size $h$ from $t_k$ to $t_{k+1} = t_k + h$, differentiating both the
+Euler state update and the running cost it accumulates gives
+
+$$
+a_k = \left( \mathbf{I} + h\, \nabla_{\mathbf{X}_k} (b + \sigma u)(\mathbf{X}_k, t_k) \right)^{\!\top} a_{k+1}
++ h\, \nabla_{\mathbf{X}_k} \tfrac{1}{2} \lVert u(\mathbf{X}_k, t_k) \rVert^2,
+$$ {#eq-adjoint-discrete}
+
+and rearranging and letting $h \to 0$ recovers @eq-adjoint-ode.
+
+The loss regresses the control onto the noisy target $-\sigma^\top a$:
+
+$$
+\mathcal{L}(u) = \mathbb{E}_{\mathbf{X} \sim p^{\bar{u}}}\left[ \tfrac{1}{2} \int_0^1
+\lVert u(\mathbf{X}_t, t) + \sigma(t)^\top a(t; \mathbf{X}, \bar{u}) \rVert^2 dt \right],
+\qquad \bar{u} = \mathrm{stopgrad}(u),
+$$ {#eq-am-loss}
+
+where trajectories are sampled from the current control with gradients
+stopped. An L2 regression is minimized by the conditional mean of its target,
+so a fixed point satisfies
+$u = -\sigma^\top \mathbb{E}[a \mid \mathbf{X}_t]$.
+The paper proves that the unique fixed point of this relation is
+$u^*$, the optimal control @eq-am-control. The loss is again a velocity-matching L2
+regression, like the pre-training loss.
+
+The full method uses a cheaper lean adjoint that drops the terms involving
+$u$,
+
+$$
+\frac{d}{dt} \tilde{a}(t) = -\tilde{a}(t)^\top \nabla_{\mathbf{x}} b(\mathbf{X}_t, t),
+\qquad \tilde{a}(1) = -\nabla r(\mathbf{X}_1),
+$$
+
+and the resulting loss has the same unique critical point $u^*$
+[@domingoenrich2025adjoint].
+
+This construction answers the credit assignment problem of @sec-ddpo
+directly: the adjoint gives every timestep of a trajectory its own target,
+instead of one shared scalar. It has two costs. Every training trajectory
+needs an extra backward ODE solve, computed with vector-Jacobian products
+through the model; the lean adjoint keeps this cost affordable
+[@domingoenrich2025adjoint]. And the terminal condition $-\nabla r$ requires a
+differentiable reward, unlike the black-box rewards that DDPO and
+GRPO-type methods accept.
+
+### Results
+
+@fig-adjoint-results compares samples from the base flow-matching model with
+classifier-free guidance and from the model fine-tuned by adjoint matching on
+ImageReward. In these samples, the fine-tuned images are brighter and more
+detailed than the base images (for example, the city skyline at sunset is a
+dark silhouette in the base samples), while samples of the same prompt still
+differ in composition.
+
+![Three samples each for three prompts from the base flow-matching model with
+classifier-free guidance (left) and from the model fine-tuned with adjoint
+matching (right). Reproduced from
+[@domingoenrich2025adjoint].](figures/lec23/chaehyun1-fig8-adjoint-results.png){#fig-adjoint-results width=100%}
+
+
+## Practical Failure Modes {#sec-failure}
+
+The reward used for fine-tuning is a proxy for what we want, so a higher
+reward does not guarantee a better model. The papers report two failures:
+reward over-optimization and the collapse of diversity.
+
+### Reward Over-Optimization
+
+DDPO describes reward over-optimization as the model reaching a high reward
+while drifting so far from the pre-training distribution that it is no longer
+useful [@black2024training]. The papers report the following instances.
+
+- **DDPO.** With the incompressibility reward the model eventually stops
+  producing meaningful content and outputs high-frequency noise. With the
+  LLaVA prompt-alignment reward on "n animals" prompts, it learns to draw text
+  that loosely resembles the requested number instead of the correct count of
+  animals, a typographic attack on the vision-language model. DDPO uses no KL
+  term in its main experiments; for qualitative results the authors pick the
+  last checkpoint before quality deteriorates [@black2024training].
+- **DanceGRPO.** Training on HPS alone gives unnatural, "oily" images
+  (@fig-dancegrpo-results); adding the CLIP score keeps them more realistic.
+  Using independent initial noise within a group led to reward hacking on
+  video [@xue2025dancegrpo].
+- **FlowGRPO.** Without the KL term, the GenEval score still reaches 0.95, but
+  image-quality metrics drop (for example, DeQA from 4.01 to 2.77). With the
+  KL term the same high reward is reached while quality is kept, though more
+  slowly; the authors conclude that the KL term is not equivalent to early
+  stopping [@liu2026flow].
+
+### Diversity Collapse
+
+The risk of diversity collapse can be understood from the
+closed-form optimum @eq-rlhf-opt.
+For any two images $\mathbf{x}$ and $\mathbf{x}'$,
+
+$$
+\frac{p^*_\theta(\mathbf{x} \mid \mathbf{c})}{p^*_\theta(\mathbf{x}' \mid \mathbf{c})}
+= \frac{p_{\text{ref}}(\mathbf{x} \mid \mathbf{c})}{p_{\text{ref}}(\mathbf{x}' \mid \mathbf{c})}
+\exp\!\left( \frac{r(\mathbf{c}, \mathbf{x}) - r(\mathbf{c}, \mathbf{x}')}{\beta} \right).
+$$ {#eq-tilt-ratio}
+
+If $r(\mathbf{c}, \mathbf{x}) > r(\mathbf{c}, \mathbf{x}')$, this ratio grows
+without bound as $\beta \to 0$. In the limit all probability mass moves to the
+highest-reward images in the support of $p_{\text{ref}}$; with a single
+maximizer the optimum is a point mass. Without a KL term ($\beta = 0$) the
+objective is just $\mathbb{E}[r]$, which every distribution on the maximizers
+attains, so the objective itself does not favor diversity.
+
+FlowGRPO reports this behavior: trained on PickScore without the KL term, the
+model converges to a single style, and different seeds give nearly identical
+images [@liu2026flow]. With a KL term the optimum stays the tilted
+distribution of @eq-rlhf-opt, which still differs from the base model. For
+adjoint matching, which keeps this regularization through the control energy,
+sample diversity is lower than that of the base model (DreamSim 39.88 against
+56.53, both sampled without guidance) [@domingoenrich2025adjoint].
+
+
+### Example: Diversity Collapse as the KL Weakens {#sec-tilt-example}
+
+We check @eq-tilt-ratio in one dimension (scalar $x$, so not set in bold).
+The reference model is the two-mode mixture
+$p_{\text{ref}} = \tfrac{1}{2}\mathcal{N}(-2, 0.5^2) + \tfrac{1}{2}\mathcal{N}(2, 0.5^2)$,
+and the reward $r(x) = -(x - 1.5)^2$ is highest at $x = 1.5$, near the right
+mode. The distribution that maximizes the KL-regularized objective @eq-rlhf
+is the reward-tilted distribution @eq-rlhf-opt, here without a prompt:
+
+$$
+p^*(x) \propto p_{\text{ref}}(x) \exp\!\left( r(x) / \beta \right),
+$$
+
+which we compute exactly for several values of $\beta$. A large $\beta$ keeps
+$p^*$ close to $p_{\text{ref}}$; a small $\beta$ lets the reward dominate.
+
+
+```{.python}
+import numpy as np
+
+# Reference model: two-mode mixture 0.5 N(-2, 0.5^2) + 0.5 N(2, 0.5^2).
+# Reward with a single maximizer at x = 1.5.
+x = np.linspace(-6, 6, 24001)
+dx = x[1] - x[0]
+p_ref = 0.5 * sum(np.exp(-(x - m) ** 2 / (2 * 0.5 ** 2)) for m in (-2.0, 2.0))
+p_ref /= p_ref.sum() * dx
+r = -(x - 1.5) ** 2
+
+def tilted(beta):                      # p* = p_ref exp(r / beta) / Z, as in the RLHF optimum
+    logp = np.log(p_ref + 1e-300) + r / beta
+    p = np.exp(logp - logp.max())
+    return p / (p.sum() * dx)
+
+for beta in (np.inf, 4.0, 1.0, 0.25, 0.05):
+    p = p_ref if np.isinf(beta) else tilted(beta)
+    mean = (x * p).sum() * dx
+    std = np.sqrt(((x - mean) ** 2 * p).sum() * dx)
+    left = p[x < 0].sum() * dx
+    reward = (r * p).sum() * dx
+    print(beta, round(reward, 3), round(left, 3), round(std, 3))
+```
+
+For each $\beta$ we report the expected reward, the probability of the left
+mode at $x = -2$, which has the lower reward, and the standard deviation of
+$p^*$ as a simple measure of diversity.
+
+| $\beta$ | expected reward | probability of the left mode ($x < 0$) | std of $p^*$ |
+|---|---|---|---|
+| $\infty$ (reference) | $-6.500$ | 0.500 | 2.062 |
+| 4 | $-1.036$ | 0.065 | 0.995 |
+| 1 | $-0.280$ | $< 0.001$ | 0.411 |
+| 0.25 | $-0.111$ | $< 0.001$ | 0.289 |
+| 0.05 | $-0.025$ | $< 0.001$ | 0.151 |
+
+: The optimum $p^* \propto p_{\text{ref}} \exp(r/\beta)$ for decreasing $\beta$. The left mode is the lower-reward mode at $x = -2$. {#tbl-tilt}
+
+![Left: the reference model and the optimum $p^*$ for decreasing $\beta$; the
+dashed line marks the reward maximizer. Right: as $\beta$ decreases, the
+expected reward rises toward its maximum 0 while the standard deviation of
+$p^*$ falls toward 0. Higher reward is bought with lower
+diversity.](figures/lec23/chaehyun1-fig9-tilt-diversity.png){#fig-tilt width=100%}
+
+@tbl-tilt and @fig-tilt show the collapse in two stages, as @eq-tilt-ratio
+predicts: $p^*$ reweights $p_{\text{ref}}$ by $\exp(r/\beta)$, so large reward
+differences matter already at moderate $\beta$ and small ones only at small
+$\beta$.
+
+- **The low-reward mode disappears first.** The left mode is far from the
+  maximizer, so its reward is much lower. Already at $\beta = 4$ its
+  probability falls from 0.5 to 0.065.
+- **The remaining mode then narrows.** Inside the right mode the reward
+  differences are small, so it shrinks only as $\beta$ becomes small. Its
+  standard deviation falls from 0.411 at $\beta = 1$ to 0.151 at
+  $\beta = 0.05$, toward the point mass at $x = 1.5$.
+
+A smaller $\beta$ therefore buys a higher expected reward with lower
+diversity, and without the KL term ($\beta = 0$) nothing in the objective
+prevents the collapse.
+
+
+## Connections and Further Reading {#sec-ch24-summary}
+
+- **Two axes.** The methods differ in the per-step training signal they
+  obtain from a reward given only at the final sample, and in whether their
+  loss is a regression-type objective or a policy-gradient update. DDPO,
+  DanceGRPO and FlowGRPO accept non-differentiable rewards but give every
+  step the same advantage, so the credit assignment problem of @eq-credit
+  remains. Diffusion-DPO avoids explicit reward modeling and online rollouts
+  by training offline on preference pairs. Adjoint matching gives each step
+  its own target through an L2 regression, but requires a differentiable
+  reward.
+- **Background.** The policy-gradient updates follow PPO
+  [@coqls1229-schulman2017ppo] and GRPO [@coqls1229-shao2024deepseekmath], and Diffusion-DPO follows DPO [@rafailov2023direct]. Reward fine-tuning of diffusion models is treated as RL in an entropy-regularized MDP in a tutorial [@uehara2024understanding].
+- **What follows.** The second axis leads to a regression view of alignment,
+  in which methods such as reward-weighted regression, DiffusionNFT, AWM and
+  RAM fine-tune toward the same reward-tilted target with an L2 regression
+  loss like the one used in pre-training.
+- **Methods covered.** DDPO [@black2024training], Diffusion-DPO
+  [@wallace2024diffusion], DanceGRPO [@xue2025dancegrpo], FlowGRPO
+  [@liu2026flow] and adjoint matching [@domingoenrich2025adjoint].
+
+---
+
+*Based on the scribe note of Chaehyun Kim, with the materials from TaeHoon Lee. Edited by Jong Chul Ye.*

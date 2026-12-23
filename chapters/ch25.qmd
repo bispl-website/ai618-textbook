@@ -1,10 +1,2461 @@
 ---
-title: "DiffusionNFT, Reward Score Matching and Reward Adjoint Matching"
+title: "DiffusionNFT, Reward Score Matching and Reinforce Adjoint Matching"
 ---
 
-::: {.callout-note}
-## Not yet written
-Lecture 24 of AI618, given 2026-12-10. This chapter is merged from
-the scribe notes for that lecture; until those are written and graded it stands
-empty.
-:::
+
+<!--
+Lecture 24 of AI618 (2026-12-10), taught from `Part 10 - Alignment of
+Diffusion and Flow Models_v7.pptx` slides 72-119.
+
+Built on the scribe note of Shayan Baghaei Nezhad, with the materials from
+GeonyoungLee.
+
+Written at stage 5 on 2026-12-23 from the deck record, the merge worksheet and
+lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
+editor made that is not in those three files is not in here either: add it.
+-->
+
+
+
+<!--
+Lecture 24 of AI618 (2026-12-10), taught from `Lecture Note 9 (Revised4nd).pdf`
+(Part 10 - Alignment of Diffusion and Flow Models) pages 72-119. Page 73
+(final-project logistics) is not covered.
+
+lecture presents; each is cited where it is used.
+-->
+
+
+## Overview {#sec-ch25-overview}
+
+The previous two lectures treated a pretrained diffusion or flow model as a
+policy. Its reverse sampler is a sequence of Gaussian transitions, so each
+step has a likelihood. A terminal reward $r(\mathbf{x}_0)$, such as an
+aesthetic score, a compositional check like GenEval, or the drug-likeness of
+a molecule, can then be raised with policy-gradient methods: DDPO
+[@black2024training], GRPO-style methods such as Flow-GRPO [@liu2026flow], or,
+for a differentiable reward, Adjoint Matching
+[@domingoenrich2025adjoint]. All of them aim at the same target.
+We want a model that earns a high reward without drifting far from the
+pretrained model $p^{\mathrm{ref}}$. Writing this as a KL-regularized
+problem gives a closed-form answer, the *reward-tilted distribution*
+[@lecture-slides-alignment, p. 77; @uehara2024understanding]:
+
+$$
+p^{\star}(\mathbf{x}_0)
+ =\arg\max_{q}\;\mathbb{E}_{\mathbf{x}_0\sim q}\big[r(\mathbf{x}_0)\big]
+ -\alpha\,\mathcal{D}_{\mathrm{KL}}\big(q\,\|\,p^{\mathrm{ref}}\big)
+ =\frac{1}{Z}\,p^{\mathrm{ref}}(\mathbf{x}_0)\exp\!\Big(\frac{r(\mathbf{x}_0)}{\alpha}\Big).
+$$ {#eq-ch25-tilted}
+
+This lecture asks *how* to reach $p^{\star}$ stably and cheaply. Its answer
+is a regression view of alignment. Pretraining a diffusion or
+flow model is a plain $L_2$ regression: noise a clean sample analytically and
+regress the network onto a closed-form score or velocity target. Policy
+gradients abandon that structure. Their losses contain exponentiated
+likelihood ratios, which forces workarounds such as fp16 training and
+matched batch sizes, and they spread a single terminal reward over all
+timesteps in a way that need not reflect each step's contribution
+[@lecture-slides-alignment, p. 79]. Fine-tuning
+becomes stable and fast once it looks like pretraining regression again, and
+this chapter develops the idea in three steps.
+
+*From policy gradients to an $L_2$ loss.* PCPO [@lee2026pcpo] replaces
+GRPO's clipped objective by a log-hinge surrogate. This builds on the
+observation that PPO-Clip is a hinge loss [@huang2024ppoclip]. PCPO also
+reweights the timesteps so that each receives credit in proportion to its
+actual contribution. The fix stabilizes training, and the reason is
+simple. The new loss is, in disguise, an $L_2$ score-matching loss.
+
+*A common form for many methods.* Reward Score Matching (RSM)
+[@lee2026rsm] shows that this is no accident. Soft-RL policy gradients
+(PPO, GRPO and their variants), direct reward backpropagation (DRaFT, ReFL),
+optimal control (Adjoint Matching, VGG-Flow) and GFlowNet-style methods all
+regress the model score onto one target: the reference score plus a
+*value guidance* term, with an optional anchor to the previous policy. The
+methods then differ along three knobs. These are how the value guidance is
+estimated, how strongly it is applied at each timestep, and how updates are
+regularized and clipped. Reading existing methods through the knobs exposes
+their bias, variance and compute tradeoffs. It also suggests simple
+redesigns. One such redesign of GRPO reaches a GenEval score of 0.97 at
+about a fifth of TempFlow-GRPO's training cost.
+
+*Regression methods for black-box rewards.* The last part covers methods
+that never form a likelihood at all. Each draws a clean sample from the
+current model, scores it, noises it exactly as in pretraining, and
+regresses. DiffusionNFT [@zheng2026diffusionnft] is online reward-weighted
+regression with an anchor to the old policy. Advantage Weighted Matching
+(AWM) [@xue2026awm] shows that DDPO is secretly score matching with noisy
+targets. AWM instead weights the pretraining loss on clean samples by the
+advantage. Reinforce Adjoint Matching (RAM) [@bergmeister2026ram] keeps the
+regression structure of Adjoint Matching but replaces the adjoint by a
+REINFORCE estimate, so it needs no SDE rollouts and no reward gradient.
+Reward-based velocity matching [@choi2026rvm] connects these methods. They
+all aim at the same target $p^{\star}$ with the same $L_2$ regression and
+differ only in the weight, the regression target and the anchor. These
+three choices decide how directly, and how fast, each method reaches
+$p^{\star}$. On Stable Diffusion 3.5 Medium, their papers report reaching
+Flow-GRPO's rewards up to 25x faster in wall-clock time (DiffusionNFT), with
+up to 34x fewer GPU-hours (AWM), and with up to 50x fewer training steps
+(RAM).
+
+The chapter follows the lecture in this order. It first sets up the tilted
+target and the Soft-RL view, then explains why policy gradients are unstable
+and how PCPO repairs them, and then presents the RSM framework and its three
+knobs, followed by the GenEval case study. The regression methods
+DiffusionNFT, AWM and RAM come last. A one-dimensional Gaussian example at
+the end works out the tilted target, the RSM target and the fixed point of
+RAM by hand.
+
+## Notation {#sec-ch25-notation}
+
+| Symbol | Meaning |
+|:---|:---|
+| $\mathbf{x}_0$, $\mathbf{x}_1$, $\mathbf{x}_t$ | Clean sample, pure noise $\mathbf{x}_1\sim\mathcal N(0,I)$, and the state at time $t\in[0,1]$ |
+| $\boldsymbol\epsilon$ | Standard Gaussian noise used to corrupt $\mathbf{x}_0$ in the forward process |
+| $a_t$, $b_t$ | Affine path coefficients, $\mathbf{x}_t=a_t\mathbf{x}_0+b_t\boldsymbol\epsilon$; rectified flow uses $a_t=1-t$, $b_t=t$ |
+| $r(\mathbf{x}_0)$ | Terminal reward, given only for the clean sample; may be a black box |
+| $\alpha$ | KL-regularization strength (temperature) in @eq-ch25-tilted |
+| $p^{\mathrm{ref}}$, $p^{\theta}$, $p^{\theta^\dagger}$, $p^{\star}$ | Pretrained (reference), current, previous (old, data-collecting) and optimal tilted models |
+| $V_t(\mathbf{x}_t)$ | Soft value function at time $t$, with $V_0=r$ |
+| $s_t(\mathbf{x}_t)=\nabla_{\mathbf{x}_t}\log p_t(\mathbf{x}_t)$ | Score; $s^{\theta}_t$, $s^{\mathrm{ref}}_t$, $s^{\star}_t$ for the respective models |
+| $v_t(\mathbf{x}_t)$ | Velocity field of the flow ODE $d\mathbf{x}_t=v_t(\mathbf{x}_t)\,dt$; $v^{\theta}_t$, $v^{\mathrm{ref}}_t$ likewise |
+| $\widehat{\mathbf{x}}_{0\mid t}$ | Tweedie estimate $\mathbb{E}[\mathbf{x}_0\mid\mathbf{x}_t]$ of the clean sample |
+| $0=t_0<t_1<\dots<t_N=1$ | Sampler time grid; a reverse step goes from $t_i$ to $t_{i-1}$ |
+| $\kappa(t_i)$, $\Omega(t_i)$, $\sigma_{t_i}$ | Mean coefficients and standard deviation of one reverse step, @eq-ch25-kernel |
+| $\rho_t(\theta)$ | Per-step importance ratio $p^{\theta}(\mathbf{x}_{t_{i-1}}\mid\mathbf{x}_{t_i})/p^{\theta^\dagger}(\mathbf{x}_{t_{i-1}}\mid\mathbf{x}_{t_i})$ |
+| $\widehat A^{g}$, $G$ | Group-normalized advantage of sample $g$ and group size in GRPO |
+| $\Psi_{t}$, $\widehat\Psi_{t}$, $\Psi^{\star}_{t}$ | Value guidance used in a method, its estimate, and the optimal value guidance |
+| $\gamma(t)$, $C_1(t)$, $C_2(t)$, $h(t)$ | Temporal weight on guidance, regression and trust-region weights, and guidance strength in RSM |
+
+: Notation used in this chapter. {#tbl-ch25-notation}
+
+**Time runs from data to noise.** Throughout
+[@lecture-slides-alignment, p. 74], $t=0$ is clean data and $t=1$ is
+Gaussian noise. Sampling integrates *backwards* in $t$, from $t=1$ to $t=0$. On
+the discrete grid, a reverse step therefore maps $\mathbf{x}_{t_i}$ to
+$\mathbf{x}_{t_{i-1}}$. "Low-SNR timesteps" are those near $t=1$, and
+"high-SNR timesteps" are those near $t=0$. DDPO counts steps in the opposite direction, with
+$\mathbf{x}_T$ as noise and $\mathbf{x}_0$ as data, but the meaning is the same.
+Flow-GRPO, DiffusionNFT, AWM, RAM and RVM all use $t=0$ for data and,
+in the rectified-flow case, the path
+
+$$
+\mathbf{x}_t=(1-t)\,\mathbf{x}_0+t\,\boldsymbol\epsilon,
+\qquad
+v^{\mathrm{fwd}}_t:=\frac{d\mathbf{x}_t}{dt}=\boldsymbol\epsilon-\mathbf{x}_0 .
+$$ {#eq-ch25-path}
+
+Conditional flow matching regresses $v^{\theta}_t(\mathbf{x}_t)$ onto
+$v^{\mathrm{fwd}}_t$ [@lipman2023fm]. The minimizer is the marginal velocity
+$v_t(\mathbf{x})=\mathbb{E}[\boldsymbol\epsilon-\mathbf{x}_0\mid\mathbf{x}_t=\mathbf{x}]$.
+The superscript "fwd" marks a target built from the forward process alone,
+as in pretraining. The regression methods at the end of the lecture all use
+this target.
+
+**Two uses of the letter alpha.** In this chapter $\alpha$ is always the KL
+temperature. DiffusionNFT and AWM write the forward process as
+$\alpha_t\mathbf{x}_0+\sigma_t\boldsymbol\epsilon$. We write those
+coefficients $a_t,b_t$ instead, following RSM [@lee2026rsm, Sec. 2.2]. In
+turn, $\sigma_{t_i}$ always denotes the standard deviation of a discrete
+*reverse* step, never a forward noise level.
+
+**Score, velocity and the clean-sample estimate.** For the path
+@eq-ch25-path, Tweedie's formula [@efron2011] gives
+$\mathbb{E}[\boldsymbol\epsilon\mid\mathbf{x}_t]=-t\,s_t(\mathbf{x}_t)$.
+To see this, differentiate $p_t(\mathbf{x})=\int p(\mathbf{x}\mid\mathbf{x}_0)\,p_0(\mathbf{x}_0)\,d\mathbf{x}_0$
+and divide by $p_t(\mathbf{x})$. This gives
+$s_t(\mathbf{x})=\mathbb{E}[\nabla_{\mathbf{x}}\log p(\mathbf{x}\mid\mathbf{x}_0)\mid\mathbf{x}_t=\mathbf{x}]$.
+The conditional $p(\mathbf{x}_t\mid\mathbf{x}_0)=\mathcal N((1-t)\mathbf{x}_0,t^2I)$
+has score $-(\mathbf{x}_t-(1-t)\mathbf{x}_0)/t^2=-\boldsymbol\epsilon/t$,
+and taking the conditional mean gives the formula.
+Substituting $\mathbf{x}_0=\boldsymbol\epsilon-v^{\mathrm{fwd}}_t$ into
+@eq-ch25-path gives $\mathbf{x}_t=\boldsymbol\epsilon-(1-t)v^{\mathrm{fwd}}_t$.
+Taking the conditional expectation of both sides then gives
+$\mathbb{E}[\boldsymbol\epsilon\mid\mathbf{x}_t]=\mathbf{x}_t+(1-t)v_t(\mathbf{x}_t)$.
+Hence
+
+$$
+s_t(\mathbf{x}_t)=-\frac{\mathbf{x}_t+(1-t)\,v_t(\mathbf{x}_t)}{t},
+\qquad
+\widehat{\mathbf{x}}_{0\mid t}=\mathbf{x}_t-t\,v_t(\mathbf{x}_t).
+$$ {#eq-ch25-score-velocity}
+
+The map between score and velocity is affine in the network output. A
+difference of two scores is therefore a fixed multiple of the difference of
+the corresponding velocities:
+
+$$
+s^{\theta}_t-s^{\mathrm{ref}}_t=-\delta(t)\,\big(v^{\theta}_t-v^{\mathrm{ref}}_t\big),
+\qquad \delta(t)=\frac{1-t}{t}.
+$$ {#eq-ch25-delta}
+
+This is why objectives can be stated with scores or with velocities
+interchangeably. Only the
+time-dependent factor $\delta(t)$ changes. RSM defines $\delta(t)$ in this
+way for any parameterization. For $\boldsymbol\epsilon$-prediction in a
+variance-preserving diffusion,
+$\delta(t)=1/\sqrt{1-\bar\alpha_t}$ [@lee2026rsm, App. D.2].
+
+**One reverse step.** A first-order discretization of the reverse-time
+SDE, which shares the marginals of the flow ODE
+[@sde; @liu2026flow], has a Gaussian transition kernel
+[@lee2026rsm, Eq. 5]:
+
+$$
+p_{t_i}(\mathbf{x}_{t_{i-1}}\mid\mathbf{x}_{t_i})
+ =\mathcal N\!\big(\kappa(t_i)\,\mathbf{x}_{t_i}+\Omega(t_i)\,s_{t_i}(\mathbf{x}_{t_i}),\;\sigma_{t_i}^2 I\big).
+$$ {#eq-ch25-kernel}
+
+The coefficients follow from one Euler-Maruyama step. Let $g_t$ be the
+diffusion coefficient of the sampling SDE. The SDE with the same marginals
+as the flow ODE has drift $v_t-\frac{g_t^2}{2}s_t$ and is integrated
+backwards in $t$ [@sde]. By @eq-ch25-score-velocity,
+$v_t=-(\mathbf{x}_t+t\,s_t)/(1-t)$. A step of length $\Delta t_i$ from
+$t_i$ down to $t_{i-1}$ is therefore
+
+$$
+\begin{aligned}
+\mathbf{x}_{t_{i-1}}
+&=\mathbf{x}_{t_i}-\Delta t_i\Big(v_{t_i}-\frac{g_{t_i}^2}{2}s_{t_i}\Big)+g_{t_i}\sqrt{\Delta t_i}\,\boldsymbol\epsilon\\
+&=\underbrace{\Big(1+\frac{\Delta t_i}{1-t_i}\Big)}_{\kappa(t_i)}\mathbf{x}_{t_i}
++\underbrace{\Delta t_i\Big(\frac{t_i}{1-t_i}+\frac{g_{t_i}^2}{2}\Big)}_{\Omega(t_i)}s_{t_i}
++\underbrace{g_{t_i}\sqrt{\Delta t_i}}_{\sigma_{t_i}}\boldsymbol\epsilon .
+\end{aligned}
+$$
+
+So $\kappa$ is fixed by the path, $\Omega$ and $\sigma_{t_i}$ also
+depend on the injected noise $g$, and $\Omega$ is proportional to the
+step length. The score enters only through the mean. So two models that share the sampler, such as $p^{\theta}$ and
+$p^{\mathrm{ref}}$, differ at each step by a mean shift alone. The KL
+divergence between two Gaussians with a common covariance is then a
+squared distance between scores:
+
+$$
+\mathcal{D}_{\mathrm{KL}}\big(p^{\theta}_{t_i}(\cdot\mid\mathbf{x}_{t_i})\,\|\,p^{\mathrm{ref}}_{t_i}(\cdot\mid\mathbf{x}_{t_i})\big)
+ =\frac{\Omega(t_i)^2}{2\sigma_{t_i}^2}\,\big\|s^{\theta}_{t_i}(\mathbf{x}_{t_i})-s^{\mathrm{ref}}_{t_i}(\mathbf{x}_{t_i})\big\|^2 .
+$$ {#eq-ch25-step-kl}
+
+Indeed, for $\mathcal N(\boldsymbol\mu_1,\sigma^2I)$ and
+$\mathcal N(\boldsymbol\mu_2,\sigma^2I)$ the KL divergence is
+$\|\boldsymbol\mu_1-\boldsymbol\mu_2\|^2/(2\sigma^2)$, and by
+@eq-ch25-kernel the two means differ by
+$\Omega(t_i)(s^{\theta}_{t_i}-s^{\mathrm{ref}}_{t_i})$.
+
+This identity is the first sign of the lecture's regression view. The
+per-step KL penalty of Soft RL is already an $L_2$ score-matching term. The
+remaining question is whether the reward term can be written the same way.
+
+## Reward alignment as a tilted distribution {#sec-ch25-tilted}
+
+### Flow models and reward models
+
+A pretrained flow model transports Gaussian noise $\mathbf{x}_1\sim p_1$
+to data $\mathbf{x}_0\sim p_0$. It does so by integrating the learned
+velocity field backwards in time, from $t=1$ to $t=0$
+[@lecture-slides-alignment, p. 74]. Pretraining fits $p_0$ to a dataset.
+Downstream we often care about a property that the dataset never measured.
+This property is measured by a *reward model*, a scalar function of the
+finished sample [@lecture-slides-alignment, p. 75]:
+
+$$
+r:\mathbb{R}^d\to\mathbb{R},\qquad \mathbf{x}_0\mapsto r(\mathbf{x}_0).
+$$ {#eq-ch25-reward}
+
+Examples include the drug-likeness score (QED) of a generated molecule, a
+learned aesthetic score of an image, a human-preference model such as
+PickScore or HPS, the accuracy of an OCR system reading the text in an
+image, or a GenEval check that an object detector finds the right objects
+in the right counts, colors and positions. Two properties of $r$ shape everything that
+follows. First, $r$ sees only the clean endpoint $\mathbf{x}_0$. None of the
+intermediate states is rewarded. Second, $r$ may be a black box. OCR
+accuracy and GenEval come from discrete detectors and string matches, so
+$\nabla r$ either does not exist or is meaningless. Methods that need
+$\nabla r$, such as DRaFT and Adjoint Matching, apply only to
+differentiable rewards. Policy gradients and the regression methods of the
+last part of the lecture do not need it.
+
+### The KL-regularized objective and its solution
+
+The naive goal is to make the model's samples score as high as possible
+[@lecture-slides-alignment, p. 76]:
+
+$$
+p^{\star}=\arg\max_q\;\mathbb{E}_{\mathbf{x}_0\sim q}\big[r(\mathbf{x}_0)\big].
+$$
+
+Assuming the maximum is attained, any distribution supported on
+$\arg\max r$ is a maximizer, a point mass on one maximizing input being the
+simplest. Nothing in the objective asks for diversity, so such a model can
+collapse to a single output. Worse, a learned reward is
+accurate only near the data it was trained on, so pushing all mass to its
+maximum rewards exactly the inputs on which it is least trustworthy. This
+is *reward hacking*, also called over-optimization. The remedy is to stay
+close to the pretrained model $p^{\mathrm{ref}}$, which already knows what
+realistic samples look like. Adding a KL penalty gives
+@eq-ch25-tilted [@lecture-slides-alignment, p. 77]. @fig-ch25-rabbit pictures the
+balance between the two terms.
+
+![Reward fine-tuning trades off two goals. Left: samples for the prompt "rabbit" as DDPO fine-tunes Stable Diffusion on an aesthetic reward [@black2024training]. Moving right, the reward rises and the style drifts away from the pretrained model. Right: the KL-regularized objective balances reward maximization against preservation of the prior. [@lecture-slides-alignment]](figures/lec24/Shayan11780-slide78-aesthetic-rabbit.png){#fig-ch25-rabbit width=100%}
+
+The closed form in @eq-ch25-tilted follows in one line from the definition
+of the KL divergence. Let $Z=\mathbb{E}_{p^{\mathrm{ref}}}[e^{r/\alpha}]$,
+which we assume finite, and let $p^{\star}=p^{\mathrm{ref}}e^{r/\alpha}/Z$. For
+any $q$ with $\mathcal{D}_{\mathrm{KL}}(q\|p^{\mathrm{ref}})<\infty$,
+
+$$
+\begin{aligned}
+\mathbb{E}_q[r]-\alpha\,\mathcal{D}_{\mathrm{KL}}(q\,\|\,p^{\mathrm{ref}})
+ &=-\alpha\,\mathbb{E}_q\Big[\log\frac{q}{p^{\mathrm{ref}}}-\frac{r}{\alpha}\Big]
+  =-\alpha\,\mathbb{E}_q\Big[\log\frac{q}{p^{\mathrm{ref}}e^{r/\alpha}/Z}\Big]+\alpha\log Z\\
+ &=-\alpha\,\mathcal{D}_{\mathrm{KL}}(q\,\|\,p^{\star})+\alpha\log Z .
+\end{aligned}
+$$ {#eq-ch25-gibbs}
+
+The last KL is nonnegative and vanishes only at $q=p^{\star}$. So
+$p^{\star}$ is the unique maximizer, and the optimal value is
+$\alpha\log Z$. This is the Gibbs variational principle
+[@uehara2024understanding]. Three consequences are worth stating.
+
+* **The target is fixed before any algorithm is chosen.** Every method in
+  this lecture, from GRPO to RAM, is a way to approximate the same
+  $p^{\star}$. They differ in how they approximate it, not in what they
+  aim at (@tbl-ch25-glance).
+* **$\alpha$ interpolates between the prior and the reward.** As
+  $\alpha\to\infty$, $p^{\star}\to p^{\mathrm{ref}}$. As $\alpha\to0$,
+  $p^{\star}$ concentrates on the highest-reward points *within the support
+  of* $p^{\mathrm{ref}}$. It can never place mass where the pretrained model
+  places none. This is the precise sense in which the KL term guards
+  against hacking: the tuned model cannot move to inputs that the
+  pretrained model never produces, where a learned reward is least
+  reliable. Inside that support the reward still sets the weights, and
+  $\alpha$ controls how strongly the model follows it.
+* **Tilting reweights, it does not invent.** $p^{\star}$ is
+  $p^{\mathrm{ref}}$ multiplied by a positive function. Modes of
+  $p^{\mathrm{ref}}$ with high reward grow and modes with low reward shrink.
+  For a Gaussian $p^{\mathrm{ref}}=\mathcal N(m,s^2)$ and a linear reward
+  $r(x)=cx$, completing the square gives
+  $p^{\star}=\mathcal N(m+cs^2/\alpha,\,s^2)$, a pure shift of the mean. We
+  return to this case in the worked example.
+
+@fig-ch25-tilt shows all three effects for a one-dimensional reference
+with three modes.
+
+![Reward tilting in one dimension. (a) A reference $p^{\mathrm{ref}}$ with three modes, tilted by the linear reward $r(x_0)=x_0$ at three temperatures. As $\alpha$ decreases, mass moves to the right-most mode, and each mode also shifts to the right. Within each Gaussian component this shift equals $s^2/\alpha$, as in the text. (b) The tradeoff traced by $p^{\star}$ as $\alpha$ varies: expected reward against $\mathcal{D}_{\mathrm{KL}}(p^{\star}\|p^{\mathrm{ref}})$. Each point is optimal for its $\alpha$. Lower $\alpha$ buys reward with KL at a diminishing rate. Own computation; script in `code/ch25/fig_tilt_hinge.py`.](figures/lec24/Shayan11780-tilt-1d.png){#fig-ch25-tilt width=100%}
+
+### From the endpoint to the trajectory: Soft RL
+
+A diffusion or flow model does not represent $p_0$ directly. It represents
+a chain of reverse transitions, so the KL penalty has to be stated on the
+chain. Soft RL treats sampling as a Markov decision process
+[@black2024training; @uehara2024understanding; @lee2026rsm, Eq. 6]. The state at
+step $i$ is $\mathbf{x}_{t_i}$, together with the prompt. The action is the next
+state $\mathbf{x}_{t_{i-1}}$. The policy is the reverse kernel
+$p^{\theta}_{t_i}(\mathbf{x}_{t_{i-1}}\mid\mathbf{x}_{t_i})$ of
+@eq-ch25-kernel. The reward $r(\mathbf{x}_0)$ arrives only at the terminal step.
+The objective penalizes the KL divergence of every step from the reference
+step:
+
+$$
+\max_{\theta}\;
+\mathbb{E}_{\tau\sim p^{\theta}}\Big[r(\mathbf{x}_0)
+ -\alpha\sum_{i=1}^{N}\mathcal{D}_{\mathrm{KL}}\big(p^{\theta}_{t_i}(\cdot\mid\mathbf{x}_{t_i})\,\|\,p^{\mathrm{ref}}_{t_i}(\cdot\mid\mathbf{x}_{t_i})\big)\Big],
+$$ {#eq-ch25-softrl}
+
+where $\tau=(\mathbf{x}_{t_N},\dots,\mathbf{x}_{t_0})$ is the whole
+trajectory. Both models start from the same noise $\mathbf{x}_{t_N}\sim p_1$.
+By the chain rule of KL divergence, the expected sum of per-step KLs equals the KL
+between the two path distributions,
+$\mathcal{D}_{\mathrm{KL}}(P^{\theta}\|P^{\mathrm{ref}})$. So
+@eq-ch25-softrl is @eq-ch25-tilted written on paths instead of endpoints.
+Its maximizer follows from @eq-ch25-gibbs with the path in place of
+$\mathbf{x}_0$:
+
+$$
+P^{\star}(\tau)=\frac{1}{Z}\,P^{\mathrm{ref}}(\tau)\exp\!\Big(\frac{r(\mathbf{x}_0)}{\alpha}\Big).
+$$ {#eq-ch25-path-tilt}
+
+Two facts can be read off @eq-ch25-path-tilt. They organize the rest of
+the lecture.
+
+**The endpoint marginal is right, and the noising law is unchanged.** The
+exponential weight depends on the path only through $\mathbf{x}_0$. Hence
+$P^{\star}$ has endpoint marginal $p^{\star}$ from @eq-ch25-tilted.
+Conditioned on its endpoint, the path has exactly the reference law,
+$P^{\star}(\tau\mid\mathbf{x}_0)=P^{\mathrm{ref}}(\tau\mid\mathbf{x}_0)$.
+Fine-tuning should change *which* clean samples are produced, but not how
+a clean sample relates to its noisy versions. RAM builds its method on
+exactly this fact [@bergmeister2026ram, Thm. 3.1]. It is also why the
+regression methods may noise a generated $\mathbf{x}_0$ "as in pretraining".
+Adjoint Matching shows that in continuous time this requires the memoryless
+noise schedule [@domingoenrich2025adjoint].
+
+**Intermediate marginals are tilted by a value function.** Define the soft
+value as the log-partition of the reward that remains from state
+$\mathbf{x}_t$ under the reference model:
+
+$$
+V_t(\mathbf{x}_t)=\alpha\log\mathbb{E}_{P^{\mathrm{ref}}}\Big[\exp\!\Big(\frac{r(\mathbf{x}_0)}{\alpha}\Big)\,\Big|\,\mathbf{x}_t\Big],
+\qquad V_0=r.
+$$ {#eq-ch25-value}
+
+Integrating @eq-ch25-path-tilt over every coordinate except
+$\mathbf{x}_t$ gives
+
+$$
+p^{\star}_t(\mathbf{x}_t)
+=\frac{1}{Z}\int P^{\mathrm{ref}}(\tau)\,e^{r(\mathbf{x}_0)/\alpha}\,d\tau_{\setminus t}
+=\frac{1}{Z}\,p^{\mathrm{ref}}_t(\mathbf{x}_t)\,
+\mathbb{E}_{P^{\mathrm{ref}}}\big[e^{r(\mathbf{x}_0)/\alpha}\mid\mathbf{x}_t\big]
+=\frac{1}{Z}\,p^{\mathrm{ref}}_t(\mathbf{x}_t)\,e^{V_t(\mathbf{x}_t)/\alpha}.
+$$
+
+This is the same tilt as @eq-ch25-tilted, with $V_t$ in place of $r$
+[@lee2026rsm, Eq. 7]. The same computation on the pair
+$(\mathbf{x}_{t_i},\mathbf{x}_{t_{i-1}})$ gives
+$p^{\star}(\mathbf{x}_{t_i},\mathbf{x}_{t_{i-1}})=p^{\mathrm{ref}}(\mathbf{x}_{t_i},\mathbf{x}_{t_{i-1}})\,e^{V_{t_{i-1}}(\mathbf{x}_{t_{i-1}})/\alpha}/Z$,
+because the reference chain is Markov, so the remaining reward depends on
+the pair only through $\mathbf{x}_{t_{i-1}}$. Dividing by
+$p^{\star}_{t_i}(\mathbf{x}_{t_i})$ shows that the optimal policy is the
+reference kernel reweighted by the gain in value,
+$p^{\star}(\mathbf{x}_{t_{i-1}}\mid\mathbf{x}_{t_i}) =p^{\mathrm{ref}}(\mathbf{x}_{t_{i-1}}\mid\mathbf{x}_{t_i})
+\exp\{(V_{t_{i-1}}(\mathbf{x}_{t_{i-1}})-V_{t_i}(\mathbf{x}_{t_i}))/\alpha\}$.
+Taking $\nabla\log$ of the tilted marginal gives the optimal score:
+
+$$
+s^{\star}_t(\mathbf{x}_t)=s^{\mathrm{ref}}_t(\mathbf{x}_t)+\frac{1}{\alpha}\nabla_{\mathbf{x}_t}V_t(\mathbf{x}_t).
+$$ {#eq-ch25-optimal-score}
+
+This is classifier guidance, with the value gradient playing the role of
+the classifier gradient. The Reward Score Matching section builds directly
+on this equation.
+Reward Score Matching regresses $s^{\theta}_t$ onto it. The methods of the
+lecture differ mainly in how they estimate the unknown
+$\nabla V_t$ [@lee2026rsm].
+
+### Why policy gradients
+
+If $V_t$ were known, @eq-ch25-optimal-score would solve the problem. It is
+an expectation over all completions of the trajectory and is not known.
+Policy gradients sidestep it. The score-function (REINFORCE) identity
+[@coqls1229-williams1992] gives the gradient of the expected reward using only
+samples and the log-likelihood of each step:
+
+$$
+\nabla_{\theta}\,\mathbb{E}_{\tau\sim p^{\theta}}[r(\mathbf{x}_0)]
+ =\mathbb{E}_{\tau\sim p^{\theta}}\Big[r(\mathbf{x}_0)\sum_{i=1}^{N}\nabla_{\theta}\log p^{\theta}_{t_i}(\mathbf{x}_{t_{i-1}}\mid\mathbf{x}_{t_i})\Big].
+$$ {#eq-ch25-reinforce}
+
+The proof is one line. Differentiate under the integral and use
+$\nabla_\theta P^{\theta}=P^{\theta}\nabla_\theta\log P^{\theta}$:
+$\nabla_\theta\int r\,P^{\theta}\,d\tau=\mathbb{E}_{P^{\theta}}[r\,\nabla_\theta\log P^{\theta}(\tau)]$.
+The path density is the initial noise density, which does not depend on
+$\theta$, times the product of the step kernels, so its log-gradient is
+the sum in @eq-ch25-reinforce.
+
+DDPO applies this to diffusion models [@black2024training]. PPO-style methods
+reuse a batch of trajectories from an old policy $\theta^\dagger$ for
+several updates. They correct the sampling mismatch with the per-step
+ratio $\rho_t(\theta)$ and clip it to the interval $[1-\xi,1+\xi]$
+[@coqls1229-schulman2017ppo]. GRPO [@coqls1229-shao2024deepseekmath] drops the learned value baseline.
+It samples a group of $G$ images per prompt and normalizes their rewards
+within the group, $\widehat A^{g}=(r^{g}-\mathrm{mean})/\mathrm{std}$. For
+flow models, which sample with a deterministic ODE, Flow-GRPO and DanceGRPO
+first convert the ODE into an SDE with the same marginals. This gives each
+step a Gaussian likelihood [@liu2026flow; @xue2025dancegrpo]. Two
+reasons make this family dominant
+[@lecture-slides-alignment, p. 78]. It works with non-differentiable,
+black-box rewards, because $r$ enters @eq-ch25-reinforce only as a scalar
+weight. It is also easy to implement, because no value network is needed.
+The cost is the subject of the next section.
+
+## Why policy gradients are unstable, and PCPO {#sec-ch25-pcpo}
+
+### The symptoms
+
+In practice, PPO and GRPO for diffusion and flow models are numerically
+fragile [@lecture-slides-alignment, p. 79]. The official Flow-GRPO
+implementation lists two workarounds [@liu2026flow]:
+
+* train in **fp16 rather than bf16**, because the importance ratio is
+  unstable otherwise, even though this costs precision in every other
+  computation;
+* use the **same batch size** for data collection and training, because
+  a different batch size gives slightly different outputs for the same
+  input.
+
+Its documentation also notes that log-probability errors are smaller at
+high-noise steps and larger at low-noise steps.
+
+All three observations follow from the form of the ratio for a Gaussian
+step. Write the old step as
+$\mathbf{x}_{t_{i-1}}=\boldsymbol\mu_{\mathrm{old}}+\sigma_{t_i}\boldsymbol\epsilon_{\mathrm{old}}$,
+where $\boldsymbol\epsilon_{\mathrm{old}}$ is the noise drawn during the
+rollout, and let $\Delta=\boldsymbol\mu_{\theta}-\boldsymbol\mu_{\mathrm{old}}$
+be the difference of the two means. Expanding both Gaussian log-densities
+in @eq-ch25-kernel gives
+
+$$
+\log\rho_t(\theta)
+=\frac{\|\mathbf{x}_{t_{i-1}}-\boldsymbol\mu_{\mathrm{old}}\|^2-\|\mathbf{x}_{t_{i-1}}-\boldsymbol\mu_{\theta}\|^2}{2\sigma_{t_i}^2}
+=\frac{\Delta\cdot\boldsymbol\epsilon_{\mathrm{old}}}{\sigma_{t_i}}-\frac{\|\Delta\|^2}{2\sigma_{t_i}^2}.
+$$ {#eq-ch25-logratio}
+
+For the second equality, substitute
+$\mathbf{x}_{t_{i-1}}-\boldsymbol\mu_{\mathrm{old}}=\sigma_{t_i}\boldsymbol\epsilon_{\mathrm{old}}$
+and
+$\mathbf{x}_{t_{i-1}}-\boldsymbol\mu_{\theta}=\sigma_{t_i}\boldsymbol\epsilon_{\mathrm{old}}-\Delta$.
+The numerator becomes
+$\sigma_{t_i}^2\|\boldsymbol\epsilon_{\mathrm{old}}\|^2-\|\sigma_{t_i}\boldsymbol\epsilon_{\mathrm{old}}-\Delta\|^2 =2\sigma_{t_i}\Delta\cdot\boldsymbol\epsilon_{\mathrm{old}}-\|\Delta\|^2$.
+
+At the first update $\theta=\theta^\dagger$, so the true $\Delta$ is zero
+and $\rho_t=1$. But the rollout and the training pass compute
+$\boldsymbol\mu$ separately. A difference in precision or in batching
+leaves a rounding error $\Delta\neq0$. @eq-ch25-logratio divides that
+error by the step's standard deviation $\sigma_{t_i}$, which is small at
+low-noise steps. It then sums over every latent dimension and finally
+exponentiates. A ratio that should be exactly 1 can then fall outside the
+clipping interval, so a clean step is clipped, or an update is driven by
+noise. @fig-ch25-precision simulates this mechanism. bf16 keeps three fewer
+mantissa bits than fp16, so its error is about eight times larger. This is
+why Flow-GRPO insists on fp16.
+
+![Rounding error alone corrupts the importance ratio. The two passes use identical weights. Each rounds the step mean of a $16\times64\times64$ latent independently, with relative error up to the unit roundoff of the format. Then $|\log\rho_t|$ is computed from @eq-ch25-logratio, summed over all dimensions. The error grows as $\sigma_{t_i}$ shrinks, quadratically once the $\|\Delta\|^2$ term dominates, and bf16 is about $2^3=8$ times worse than fp16. The dashed line marks a ratio of $1.2$. Implementations that average log-probabilities over dimensions shrink the absolute numbers, but not the dependence on $\sigma_{t_i}$ and precision. Illustrative simulation of the mechanism, not Flow-GRPO's code. Script in `code/ch25/fig_ratio_precision.py`.](figures/lec24/Shayan11780-ratio-precision.png){#fig-ch25-precision width=75%}
+
+PCPO [@lee2026pcpo] answers with two changes [@lecture-slides-alignment, p. 80]:
+(1) a surrogate for the ratio that avoids exponentiation, and (2) credit
+assigned to each timestep in proportion to its actual contribution.
+
+### PPO-Clip is a hinge loss
+
+The per-step PPO and GRPO loss is
+$\max\{-\rho_t\widehat A,\,-\mathrm{clip}_{\xi}(\rho_t)\widehat A\}$. It can
+be rewritten in a form that makes its mechanism plain
+[@huang2024ppoclip; @lecture-slides-alignment, p. 81]. Take
+$\widehat A>0$ first. The maximum of the two negatives is minus the
+minimum, and $\min\{\rho,\mathrm{clip}_{\xi}(\rho)\}=\min\{\rho,1+\xi\}$, so
+
+$$
+-\widehat A\min\{\rho_t,1+\xi\}
+=-\widehat A(1+\xi)+\widehat A\max\{0,\,1+\xi-\rho_t\}
+=-\widehat A(1+\xi)+\max\big\{0,\;\xi|\widehat A|-\widehat A(\rho_t-1)\big\}.
+$$
+
+For $\widehat A<0$, write $-\widehat A=|\widehat A|$. The maximum of the
+two terms is then $|\widehat A|\max\{\rho,\mathrm{clip}_{\xi}(\rho)\}=|\widehat A|\max\{\rho,1-\xi\}$, and
+
+$$
+|\widehat A|\max\{\rho_t,1-\xi\}
+=|\widehat A|(1-\xi)+|\widehat A|\max\{0,\,\rho_t-1+\xi\}
+=|\widehat A|(1-\xi)+\max\big\{0,\;\xi|\widehat A|-\widehat A(\rho_t-1)\big\}.
+$$
+
+In both cases
+
+$$
+\max\big\{-\rho_t\widehat A,\,-\mathrm{clip}_{\xi}(\rho_t)\widehat A\big\}
+=\max\big\{0,\;\xi|\widehat A|-\widehat A\,(\rho_t-1)\big\}+c(\widehat A),
+$$ {#eq-ch25-hinge}
+
+where $c(\widehat A)$ does not depend on $\theta$ and so does not change
+the gradient. The right-hand side is a hinge loss, as in a support vector machine. Read
+$\rho_t-1$ as a classifier score and $\mathrm{sign}(\widehat A)$ as the
+label. The loss is zero once the score has the label's sign with a margin
+of at least $\xi$. Otherwise it pushes the score in the label's direction with
+weight $|\widehat A|$. So clipping does not cap the ratio. It switches the
+gradient off once a step has moved far enough in the right direction
+(@fig-ch25-hinge). Huang et al. use this reading to generalize PPO-Clip.
+Any monotone "classifier" can replace $\rho_t-1$, and the global
+convergence guarantee still holds [@huang2024ppoclip].
+
+### The log-hinge surrogate
+
+PCPO uses that freedom and puts $\log\rho_t$ in place of $\rho_t-1$
+[@lee2026pcpo, Eq. 3; @lecture-slides-alignment, pp. 81--83]:
+
+$$
+\mathcal{L}_{\text{log-hinge}}(\theta)
+=\mathbb{E}\Big[\frac{1}{G}\sum_{g=1}^{G}\frac{1}{T}\sum_{t=1}^{T}
+\max\big\{0,\;\xi|\widehat A^{g}|-\widehat A^{g}\log\rho_t(\theta)\big\}\Big].
+$$ {#eq-ch25-loghinge}
+
+Two arguments justify the swap. The hinge reading allows any monotone
+classifier. And $\log\rho=\rho-1+O((\rho-1)^2)$ near $\rho=1$, which is the
+only region the clipping lets the optimizer visit. PCPO reports that the
+approximation error never exceeded 1.2% during training
+[@lee2026pcpo, Sec. 2.2]. Inside the active region the gradient is
+$-\widehat A\,\nabla_{\theta}\log p^{\theta}_t$. This is the REINFORCE
+direction of @eq-ch25-reinforce, without the factor $\rho_t$ that PPO
+carries. The numerical gain comes from never forming $\rho_t$. By
+@eq-ch25-logratio, $\log\rho_t$ is an explicit function of the two network
+outputs and of the stored noise. PCPO computes it directly as
+$\log\rho_t\leftarrow-\mathcal{D}_t(\theta)$ with no exponential
+[@lecture-slides-alignment, p. 83].
+
+![PPO-Clip, the hinge loss, and the log-hinge loss as functions of the ratio, for positive and negative advantage. The PPO-Clip loss (thick gray), shifted by the constant $c(\widehat A)$ of @eq-ch25-hinge, coincides exactly with the hinge loss (dashed). The log-hinge loss (orange) agrees with them inside the clipping band (shaded) and to first order at $\rho=1$. Away from the band it bends: it penalizes $\rho\to0$ more steeply when $\widehat A>0$ and grows only logarithmically when $\widehat A<0$. We use $\xi=0.2$ so the band is visible. Own computation; script in `code/ch25/fig_tilt_hinge.py`.](figures/lec24/Shayan11780-ppo-hinge.png){#fig-ch25-hinge width=100%}
+
+### Proportionate credit assignment
+
+The second problem sits inside $\log\rho_t$ itself. For a DDIM sampler the
+step mean depends on the noise prediction through
+$\boldsymbol\mu=\dots-C(t)\,\widehat{\boldsymbol\epsilon}$. Substituting
+into @eq-ch25-logratio gives PCPO's Proposition 1 [@lee2026pcpo]:
+
+$$
+\log\rho_t=-\mathcal{D}_t(\theta),\qquad
+\mathcal{D}_t(\theta)=w(t)\big(\widehat{\boldsymbol\epsilon}^{(t)}_{\theta}-\widehat{\boldsymbol\epsilon}^{(t)}_{\mathrm{old}}\big)\cdot\boldsymbol\epsilon^{(t)}_{\mathrm{old}}
++\tfrac12\big\|w(t)\big(\widehat{\boldsymbol\epsilon}^{(t)}_{\theta}-\widehat{\boldsymbol\epsilon}^{(t)}_{\mathrm{old}}\big)\big\|^2,
+$$ {#eq-ch25-pcpo-D}
+
+$$
+w(t)=\frac{C(t)}{\sigma_t},\qquad
+C(t)=\frac{\sqrt{1-\bar\alpha_t}}{\sqrt{\alpha_t}}-\sqrt{1-\bar\alpha_{t-1}-\sigma_t^2}
+\quad\text{(diffusion, DDIM)}.
+$$
+
+Both lines follow from the DDIM update with noise $\sigma_t$,
+
+$$
+\mathbf{x}_{t-1}=\sqrt{\bar\alpha_{t-1}}\,\frac{\mathbf{x}_t-\sqrt{1-\bar\alpha_t}\,\widehat{\boldsymbol\epsilon}}{\sqrt{\bar\alpha_t}}
++\sqrt{1-\bar\alpha_{t-1}-\sigma_t^2}\;\widehat{\boldsymbol\epsilon}+\sigma_t\boldsymbol\epsilon
+$$
+
+[@ddim]. With $\bar\alpha_t=\alpha_t\bar\alpha_{t-1}$, the coefficient of
+$\widehat{\boldsymbol\epsilon}$ in the mean is
+$-\sqrt{1-\bar\alpha_t}/\sqrt{\alpha_t}+\sqrt{1-\bar\alpha_{t-1}-\sigma_t^2}=-C(t)$.
+So the two means differ by
+$\Delta=-C(t)\big(\widehat{\boldsymbol\epsilon}^{(t)}_{\theta}-\widehat{\boldsymbol\epsilon}^{(t)}_{\mathrm{old}}\big)$.
+Inserting this $\Delta$ into @eq-ch25-logratio, with step standard
+deviation $\sigma_t$, gives
+$\log\rho_t=-w(t)\,\Delta\widehat{\boldsymbol\epsilon}\cdot\boldsymbol\epsilon_{\mathrm{old}}-\frac12\|w(t)\Delta\widehat{\boldsymbol\epsilon}\|^2$,
+which is @eq-ch25-pcpo-D.
+
+For a flow model sampled with the marginal-preserving SDE, the same
+computation uses the velocity $\widehat{\mathbf{u}}$ in place of
+$\widehat{\boldsymbol\epsilon}$. Write $g_t$ for the SDE's diffusion
+coefficient (Flow-GRPO calls it $\sigma_t$). In the Euler step of the
+Notation section, substitute $s_t=-(\mathbf{x}_t+(1-t)v_t)/t$ from
+@eq-ch25-score-velocity. The step becomes
+$\mathbf{x}_{t-\Delta t}=\mathbf{x}_t-\Delta t\,v_t-\frac{g_t^2\Delta t}{2t}\big(\mathbf{x}_t+(1-t)v_t\big)+g_t\sqrt{\Delta t}\,\boldsymbol\epsilon$.
+So the velocity enters the mean with coefficient
+$-\Delta t\,(1+(1-t)g_t^2/(2t))$, and the step's standard deviation is
+$g_t\sqrt{\Delta t}$. Their ratio is the weight [@lee2026pcpo, Eq. 8]:
+
+$$
+w(t_i)=\frac{\sqrt{\Delta t_i}}{g_{t_i}}\Big(1+\frac{(1-t_i)\,g_{t_i}^2}{2t_i}\Big)
+\quad\text{(flow matching)}.
+$$ {#eq-ch25-pcpo-wflow}
+
+Every timestep's contribution to the gradient is therefore multiplied by a
+native weight $w(t)$. This weight is an artifact of the sampler's
+coefficients, not a choice anyone made about credit. It is far from
+uniform. For DDIM it spikes to nearly ten times its typical value near
+$t=0$. For the DanceGRPO SDE, which has constant $\sigma$ and shifted
+timesteps, it scales like $\sqrt{\Delta t_i}$ rather than $\Delta t_i$
+(@fig-ch25-pcpo-weights). Large weights do double harm.
+They let a few timesteps dominate the update, and those same timesteps
+have the largest ratios and so are clipped most often.
+
+PCPO's principle is that credit should be *proportional to the
+integration interval*, $w(t_i)\propto\Delta t_i$. This mirrors REINFORCE,
+where each action's eligibility term enters with a weight set by its
+contribution rather than by the parameterization
+[@lee2026pcpo, Sec. 2.2 and App. E]. The two model families get different
+fixes [@lecture-slides-alignment, p. 84]:
+
+* **Diffusion: reschedule the noise slightly.** Fix the DDIM schedule
+  $\alpha_t$. Then $w(t)=C(t)/\sigma_t$ has one free parameter per step,
+  $\sigma_t$. Solve for the $\sigma_t$ that makes $w(t)$ equal to a
+  constant $w^\star$, and rescale $w^\star$ to the mean of the native
+  weights. The new $\sigma_t$ stays close to the original schedule.
+* **Flow matching: reweight the loss directly.** Changing the SDE's noise
+  or the timestep shift enough to equalize @eq-ch25-pcpo-wflow would
+  depart drastically from the tuned sampler. PCPO instead replaces the
+  native weight in the loss with $w(t_i)=\zeta\Delta t_i$, where $\zeta$ is
+  the sum of the native weights over all steps
+  [@lee2026pcpo, Prop. 2]. The weights stay proportional to $\Delta t_i$
+  and keep their total.
+
+![Native timestep weights $w(t)$ (blue) and PCPO's proportional weights (orange). Left two panels, diffusion (DDIM): the native weight spikes near $t=0$. PCPO makes it constant by a small change of the variance schedule $\sigma(t)$ (second panel; the olive curve corresponds to the chosen $w^\star$). Right two panels, flow matching with the DanceGRPO SDE ($N=16$, $\eta=0.3$) and the Flow-GRPO SDE ($N=10$, $\eta=0.7$): PCPO reweights each step in proportion to $\Delta t_i$. Reproduced from Fig. 2 of @lee2026pcpo [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide84-pcpo-weights.png){#fig-ch25-pcpo-weights width=100%}
+
+### Results
+
+The two fixes together make training faster and more stable
+[@lecture-slides-alignment, pp. 85--86; @lee2026pcpo]. In
+@fig-ch25-pcpo-curves, PCPO's reward (orange) rises faster than the
+baseline's (blue) on aesthetic score, HPSv2.1, OCR and PickScore. Its
+clipping fraction (light dashed curves) is lower throughout. Faster
+progress does not come at the cost of fidelity. The paper fits a linear
+mixed model to per-prompt FID, and the coefficient $\beta$ for PCPO is
+negative, meaning better fidelity, in all three settings. In the DanceGRPO runs
+PCPO was even evaluated at a higher-reward checkpoint than the baseline,
+which usually raises FID [@lee2026pcpo, Sec. 3.2]:
+
+| Setting | $\Delta$FID ($\beta$) | $p$-value |
+|:---|---:|---:|
+| DDPO, aesthetic reward | $-7.750$ | 0.047 |
+| DanceGRPO, SD1.4, HPS | $-6.730$ | 0.026 |
+| DanceGRPO, FLUX, HPS | $-13.884$ | 0.001 |
+
+: Effect of PCPO on FID (linear mixed model; negative is better) [@lee2026pcpo; @lecture-slides-alignment, p. 85]. {#tbl-ch25-pcpo-fid}
+
+The gain carries over to prompts and rewards that were not used in
+training. On FLUX, PCPO after 120 epochs matches or beats DanceGRPO after
+180 epochs on HPSv2.1 (0.350 vs. 0.345), CLIPScore (0.398 vs. 0.387),
+PickScore (22.28 vs. 22.14) and ImageReward (1.32 vs. 1.27). In a human
+study, raters preferred PCPO to the baselines for overall preference (53%
+vs. 36%, with 11% ties), visual quality (50% vs. 33%) and text-image alignment
+(44% vs. 28%) [@lecture-slides-alignment, p. 86]. @fig-ch25-pcpo-samples
+shows the qualitative difference. The baseline samples are more cluttered and saturated, the look the paper
+attributes to model collapse, while PCPO's stay closer to natural images.
+
+![Training curves. Solid lines: reward against epoch for PCPO (orange) and the baseline (blue), DDPO on aesthetic score and DanceGRPO on HPSv2.1, OCR and PickScore. Light lines and markers: the fraction of clipped steps, right axis. After @lee2026pcpo [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide85-pcpo-curves.png){#fig-ch25-pcpo-curves width=100%}
+
+![Samples at matched training budgets. Left: DanceGRPO (top) and PCPO (bottom) on FLUX. Right: DDPO (top) and PCPO (bottom) on Stable Diffusion with an aesthetic reward. Bottom right: a human preference study between PCPO (orange) and the baselines (blue); gray is a tie. After @lee2026pcpo [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide86-pcpo-samples.png){#fig-ch25-pcpo-samples width=100%}
+
+### Was PCPO only a heuristic? A first look at the $L_2$ form
+
+Why does the fix work so well? Compare the losses of the course. Pretraining losses are plain $L_2$ regressions, denoising score
+matching [@vincent2011] and conditional flow matching
+[@lipman2023fm], and they are stable. The fine-tuning losses of
+Diffusion-DPO [@wallace2024diffusion] and GRPO are not $L_2$ losses, and
+they are unstable [@lecture-slides-alignment, p. 87]. The spoiler is that
+PCPO has, without saying so, turned GRPO into an $L_2$ loss.
+
+This is visible in @eq-ch25-pcpo-D. Write
+$\Delta\widehat{\boldsymbol\epsilon}=\widehat{\boldsymbol\epsilon}_{\theta}-\widehat{\boldsymbol\epsilon}_{\mathrm{old}}$
+and complete the square:
+
+$$
+\mathcal{D}_t(\theta)
+=\tfrac12\big\|w(t)\,\Delta\widehat{\boldsymbol\epsilon}+\boldsymbol\epsilon_{\mathrm{old}}\big\|^2-\tfrac12\|\boldsymbol\epsilon_{\mathrm{old}}\|^2 .
+$$
+
+Inside the active region of the hinge, the per-step log-hinge loss is
+$\xi|\widehat A|+\widehat A\,\mathcal{D}_t$. Up to terms that do not depend
+on $\theta$, it equals
+
+$$
+\frac{\widehat A\,w(t)^2}{2}\,
+\Big\|\widehat{\boldsymbol\epsilon}_{\theta}-\Big(\widehat{\boldsymbol\epsilon}_{\mathrm{old}}-\frac{\boldsymbol\epsilon_{\mathrm{old}}}{w(t)}\Big)\Big\|^2 .
+$$ {#eq-ch25-pcpo-l2}
+
+This is a squared-error regression of the network output onto a target
+built from the old prediction and the noise that was actually drawn. It
+has weight $\widehat A\,w(t)^2$. A positive advantage pulls the prediction
+toward the target, and a negative one pushes it away. The pull is the
+direction that would have made the sampled step more likely. Summed over a
+group, the per-sample targets average into a reward-weighted direction,
+$\mathbb{E}[\widehat A\,\boldsymbol\epsilon_{\mathrm{old}}]$. By Stein's
+lemma (@eq-ch25-stein in the next section) this is a zeroth-order estimate of a value gradient. So
+@eq-ch25-pcpo-l2 is already score matching toward "old score plus
+value guidance", the form of @eq-ch25-optimal-score. Seen this way,
+PCPO's weight $w(t)$ sets how strongly each timestep is regressed. This
+is just the tip of the iceberg. The next section makes the observation
+exact and general.
+
+## Reward Score Matching {#sec-ch25-rsm}
+
+### One problem, many methods
+
+Many reward fine-tuning methods have been proposed, and they seem to come
+from unrelated ideas. They can be sorted by two properties: whether the
+reward must be differentiable, and which framework the method was derived
+in (@fig-ch25-fragmented) [@lecture-slides-alignment, p. 88].
+
+* **Soft RL** maximizes @eq-ch25-softrl. With a differentiable reward, SQDF
+  estimates a soft Q-function without training and follows its
+  reparameterized gradient [@kang2026sqdf]. With a black-box reward, PPO,
+  GRPO and their variants (Flow-GRPO, DanceGRPO, TempFlow-GRPO, BranchGRPO,
+  GRPO-Guard, PCPO) use the score-function gradient of
+  @eq-ch25-reinforce [@liu2026flow; @xue2025dancegrpo; @he2025tempflowgrpo;
+  @li2026branchgrpo; @wang2025grpoguard; @lee2026pcpo].
+* **Optimal control** treats the fine-tuned drift as a control added to the
+  reference SDE. Adjoint Matching regresses the control onto a target
+  computed by a backward adjoint pass [@domingoenrich2025adjoint].
+  VGG-Flow matches the velocity to a value-gradient field
+  [@liu2025vggflow].
+* **GFlowNets** train the sampler so that it produces samples in
+  proportion to $e^{r/\alpha}$, using flow-balance conditions. Examples are
+  the gradient-informed Residual $\nabla$-DB [@liu2025nabladb] and DAG for
+  black-box rewards [@zhang2024dag].
+* **Reward-weighted regression** reweights a supervised loss by the reward,
+  as in DiffusionNFT [@zheng2026diffusionnft] and AWM [@xue2026awm].
+
+Direct reward backpropagation through the sampler adds one more family,
+DRaFT [@clark2024draft] and ReFL [@xu2023imagereward]. Each family comes
+with its own derivation, objective and stabilization tricks. So it is
+hard to tell which differences matter and which are incidental.
+
+![The literature on reward fine-tuning sorted by framework (rows) and by whether the reward must be differentiable (columns). One problem, many methods [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide88-fragmented.png){#fig-ch25-fragmented width=85%}
+
+Reward Score Matching (RSM) [@lee2026rsm] shows that these methods share
+one $L_2$ objective. They differ mainly in how they estimate one quantity,
+the value gradient.
+
+### Optimal value guidance
+
+Start from the optimal score @eq-ch25-optimal-score and insert it into the
+reverse kernel @eq-ch25-kernel. The optimal policy is a reference step
+whose mean is shifted by $\Omega(t_i)$ times a correction term. RSM calls
+this correction the *optimal value guidance*
+[@lee2026rsm, Prop. 3.1; @lecture-slides-alignment, p. 89]:
+
+$$
+\Psi^{\star}_{t_i}(\mathbf{x}_{t_i})
+=\frac{1}{\alpha}\nabla_{\mathbf{x}_{t_i}}V_{t_i}(\mathbf{x}_{t_i})
+=\frac{\sigma_{t_i}^2}{\alpha\,\Omega(t_i)}\,
+\mathbb{E}_{\mathbf{x}_{t_{i-1}}\sim p^{\star}_{t_i}(\cdot\mid\mathbf{x}_{t_i})}
+\big[\nabla_{\mathbf{x}_{t_{i-1}}}V_{t_{i-1}}(\mathbf{x}_{t_{i-1}})\big].
+$$ {#eq-ch25-psistar}
+
+**Proof.** The first form is @eq-ch25-optimal-score inserted into the
+kernel mean: $\kappa\mathbf{x}+\Omega s^{\star}=\kappa\mathbf{x}+\Omega s^{\mathrm{ref}}+\Omega\,\nabla V_{t_i}/\alpha$.
+For the second form, write the optimal policy as in
+@sec-ch25-tilted,
+$p^{\star}(\mathbf{x}'\mid\mathbf{x})\propto\mathcal N(\mathbf{x}';\boldsymbol\mu^{\mathrm{ref}},\sigma_{t_i}^2I)\,e^{V_{t_{i-1}}(\mathbf{x}')/\alpha}$,
+with $\boldsymbol\mu^{\mathrm{ref}}=\kappa\mathbf{x}+\Omega s^{\mathrm{ref}}$. Its score in $\mathbf{x}'$ is
+$-(\mathbf{x}'-\boldsymbol\mu^{\mathrm{ref}})/\sigma_{t_i}^2+\nabla V_{t_{i-1}}(\mathbf{x}')/\alpha$.
+A score has zero mean under its own density (integrate the derivative of
+the density), so
+
+$$
+\mathbb{E}_{p^{\star}}[\mathbf{x}']-\boldsymbol\mu^{\mathrm{ref}}
+=\frac{\sigma_{t_i}^2}{\alpha}\,\mathbb{E}_{p^{\star}}\big[\nabla V_{t_{i-1}}(\mathbf{x}')\big].
+$$
+
+The guided kernel with $\Psi^{\star}$ matches this mean when
+$\Omega\Psi^{\star}=\mathbb{E}_{p^{\star}}[\mathbf{x}']-\boldsymbol\mu^{\mathrm{ref}}$,
+which is the second form [@lee2026rsm, App. B].
+
+The second form writes the guidance at step $t_i$ through the value one
+step later. This is what makes lookahead estimators possible. If
+$\Psi^{\star}$ were known, the fine-tuned model could be trained by plain
+score matching against a fixed target, exactly as in pretraining:
+
+$$
+\mathcal{L}_{\mathrm{ideal}}(\theta)
+=\big\|s^{\theta}_{t_i}(\mathbf{x}_{t_i})-\big(s^{\mathrm{ref}}_{t_i}(\mathbf{x}_{t_i})+\Psi^{\star}_{t_i}(\mathbf{x}_{t_i})\big)\big\|^2 .
+$$ {#eq-ch25-ideal}
+
+$\Psi^{\star}$ is intractable, because it averages over all completions of
+the trajectory. Every practical method therefore uses an estimate
+$\widehat\Psi_{t_i}\approx\Psi^{\star}_{t_i}$. Most also multiply it by a
+heuristic temporal weight $\gamma(t_i)$, giving the *effective guidance*
+$\Psi_{t_i}=\gamma(t_i)\widehat\Psi_{t_i}$.
+
+### The main theorem
+
+**Theorem (Reward Score Matching** [@lee2026rsm, Thm. 3.2]**).** The
+methods in @fig-ch25-rsm-table admit the common loss
+
+$$
+\mathcal{L}(\theta)=\mathbb{E}_{t_i,\mathbf{x}_{t_i},\boldsymbol\epsilon}\Big[
+C_1(t_i)\Big(\underbrace{\big\|s^{\theta}_{t_i}-\big(s^{\mathrm{ref}}_{t_i}+\Psi_{t_i}\big)\big\|^2}_{\text{regression to guidance}}
++C_2(t_i)\underbrace{\big\|s^{\theta}_{t_i}-s^{\theta^\dagger}_{t_i}\big\|^2}_{\text{trust region}}\Big)\Big],
+$$ {#eq-ch25-rsm}
+
+where $C_1,C_2$ are weights and $s^{\theta^\dagger}$ is the score of
+the previous policy [@lecture-slides-alignment, p. 90]. $C_1>0$ always.
+$C_2$ carries the sign of the reward that enters the loss: with a
+nonnegative reward it is a true trust-region penalty, and with GRPO's
+signed advantage it can be negative, as discussed under the third knob.
+In the first on-policy update, $\theta=\theta^\dagger$, the trust-region
+term is inactive. When a PPO clip condition fires, the reward guidance
+and the old-policy term are switched off by setting
+$\Psi_{t_i}\leftarrow0$ and $C_2(t_i)\leftarrow0$. The KL regularization
+toward the reference, the part of the first square that remains, stays
+active. This is also discussed under the third knob.
+
+The gradient shows what each piece does. Differentiating @eq-ch25-rsm
+gives $2\,\mathbb{E}[J_\theta^{\top}G]$, where $J_\theta$ is the Jacobian of
+the score network and
+
+$$
+G=C_1(t_i)\Big(\underbrace{-\Psi_{t_i}}_{\text{guidance}}
++\underbrace{(s^{\theta}_{t_i}-s^{\mathrm{ref}}_{t_i})}_{\text{KL to reference}}
++C_2(t_i)\underbrace{(s^{\theta}_{t_i}-s^{\theta^\dagger}_{t_i})}_{\text{trust region}}\Big).
+$$ {#eq-ch25-rsm-grad}
+
+Three forces act on every update. Guidance pushes toward higher reward. The
+KL term pulls back to the pretrained model. The trust region pulls back to
+the policy that produced the data [@lee2026rsm, Eq. 12].
+
+**Why the theorem holds, for REINFORCE with a KL penalty.** The general
+proof is in the paper's Appendix C. One case can be checked directly
+with tools already derived in this chapter, and it shows where each
+coefficient comes from. Take the Soft-RL objective @eq-ch25-softrl and
+optimize it with the score-function surrogate $-r\log\rho_t$, where the
+ratio is taken against the old policy. The two policies differ only in
+their means,
+$\Delta=\Omega(t_i)\,(s^{\theta}_{t_i}-s^{\theta^\dagger}_{t_i})$, so
+@eq-ch25-logratio gives
+
+$$
+-r(\mathbf{x}_0)\log\rho_t
+=-\frac{r(\mathbf{x}_0)\,\Omega(t_i)}{\sigma_{t_i}}\,\boldsymbol\epsilon_{t_i}\cdot\big(s^{\theta}_{t_i}-s^{\theta^\dagger}_{t_i}\big)
++\frac{r(\mathbf{x}_0)\,\Omega(t_i)^2}{2\sigma_{t_i}^2}\big\|s^{\theta}_{t_i}-s^{\theta^\dagger}_{t_i}\big\|^2,
+$$
+
+where $\boldsymbol\epsilon_{t_i}$ is the noise drawn in that step. By
+@eq-ch25-step-kl, the per-step KL penalty equals
+$C_1\|s^{\theta}_{t_i}-s^{\mathrm{ref}}_{t_i}\|^2$ with
+$C_1=\alpha\,\Omega(t_i)^2/(2\sigma_{t_i}^2)$. Now define
+
+$$
+\widehat\Psi^{\mathrm{LA},0}_{t_i}=\frac{\sigma_{t_i}}{\alpha\,\Omega(t_i)}\,r(\mathbf{x}_0)\,\boldsymbol\epsilon_{t_i}.
+$$ {#eq-ch25-zo-point}
+
+Then the first term above equals
+$-2C_1\widehat\Psi\cdot(s^{\theta}-s^{\theta^\dagger})$, and the second
+equals $C_1\,\frac{r}{\alpha}\|s^{\theta}-s^{\theta^\dagger}\|^2$.
+Replacing $s^{\theta^\dagger}$ by $s^{\mathrm{ref}}$ in the cross term
+changes it only by a constant. Adding the KL penalty and completing the
+square therefore gives
+
+$$
+\alpha\,\mathcal{D}_{\mathrm{KL}}^{(t_i)}-r\log\rho_t
+=C_1\Big(\big\|s^{\theta}_{t_i}-(s^{\mathrm{ref}}_{t_i}+\widehat\Psi^{\mathrm{LA},0}_{t_i})\big\|^2
++\frac{r(\mathbf{x}_0)}{\alpha}\big\|s^{\theta}_{t_i}-s^{\theta^\dagger}_{t_i}\big\|^2\Big)+\text{const}.
+$$
+
+This is @eq-ch25-rsm with $\gamma=1$,
+$C_1=\frac{\alpha}{2}\Omega^2/\sigma^2$ and $C_2=r(\mathbf{x}_0)/\alpha$.
+These are exactly the entries in the "PPO / GRPO / PCPO-base" row of
+@fig-ch25-rsm-table. GRPO uses the group-normalized advantage
+$\widehat A$ in place of $r$. Without reuse of old data, $C_2$ is not
+needed, which gives the "REINFORCE + KL" row. The surrogate here is
+$\log\rho_t$, not $\rho_t-1$, and that is the role of the log-hinge
+[@lee2026rsm]. @sec-ch25-pcpo found the same structure in PCPO in
+@eq-ch25-pcpo-l2. The first-order rows follow from the same square once
+the reward-times-noise term is replaced by a reward gradient. Stein's
+lemma, derived next, shows that the two have the same expectation.
+
+### Two key findings
+
+Two facts make the unification work
+[@lecture-slides-alignment, p. 91]:
+
+1. **The log-hinge loss converts PPO and GRPO into $L_2$ form.** With
+   $\rho_t-1$, the loss is not quadratic in the score, and the derivation
+   above fails. With $\log\rho_t$ it is exactly quadratic, because the
+   step is Gaussian.
+2. **Stein's lemma makes zeroth-order and first-order estimators
+   equivalent in expectation.** For a Gaussian step
+   $\mathbf{x}'=\boldsymbol\mu+\sigma\boldsymbol\epsilon$ and any
+   differentiable $f$ with enough decay,
+
+$$
+\mathbb{E}\big[f(\boldsymbol\mu+\sigma\boldsymbol\epsilon)\,\boldsymbol\epsilon\big]
+=\sigma\,\mathbb{E}\big[\nabla f(\boldsymbol\mu+\sigma\boldsymbol\epsilon)\big].
+$$ {#eq-ch25-stein}
+
+The proof is one integration by parts. The standard normal density
+satisfies $\nabla\phi(\boldsymbol\epsilon)=-\boldsymbol\epsilon\,\phi(\boldsymbol\epsilon)$,
+so
+$\int f\,\boldsymbol\epsilon\,\phi=-\int f\,\nabla\phi=\int\phi\,\nabla_{\boldsymbol\epsilon}f =\sigma\int\phi\,\nabla f$ [@stein1981]. Apply this to the noise
+$\boldsymbol\epsilon_{t_i}$ of one reverse step and to the reward reached
+from it. The zeroth-order quantity
+$\frac{\sigma}{\alpha\Omega}\mathbb{E}[r\,\boldsymbol\epsilon_{t_i}]$
+then becomes the first-order quantity
+$\frac{\sigma^2}{\alpha\Omega}\mathbb{E}[\nabla_{\mathbf{x}_{t_{i-1}}}(\cdot)]$
+of @eq-ch25-psistar. RSM states the result for full rollouts.
+
+**Theorem (consistency of policy gradient** [@lee2026rsm, Thm. 3.7]**).**
+Let $\bar V_t(\mathbf{x})=\mathbb{E}_{P^{\star}}[r(\mathbf{x}_0)\mid\mathbf{x}_t=\mathbf{x}]$
+be the *hard value*, the expected terminal reward under the optimal
+policy. This is the value that GRPO-style implementations estimate, since
+they use the terminal reward in the rollout and add the KL penalty as a
+separate per-step term. For a full rollout to
+$t=0$, the zeroth-order lookahead estimator is unbiased for the value
+gradient:
+
+$$
+\frac{\sigma_{t_i}}{\alpha\,\Omega(t_i)}\,\mathbb{E}\big[r(\mathbf{x}_0)\,\boldsymbol\epsilon_{t_i}\big]
+=\frac{\sigma_{t_i}^2}{\alpha\,\Omega(t_i)}\,\mathbb{E}\big[\nabla_{\mathbf{x}_{t_{i-1}}}\bar V_{t_{i-1}}(\mathbf{x}_{t_{i-1}})\big].
+$$ {#eq-ch25-consistency}
+
+**Proof.** Condition on $\mathbf{x}_{t_i}$. The next state is
+$\mathbf{x}_{t_{i-1}}=\boldsymbol\mu+\sigma_{t_i}\boldsymbol\epsilon_{t_i}$,
+and the rest of the rollout depends on $\boldsymbol\epsilon_{t_i}$ only
+through $\mathbf{x}_{t_{i-1}}$. By the tower property,
+$\mathbb{E}[r(\mathbf{x}_0)\boldsymbol\epsilon_{t_i}]=\mathbb{E}[\bar V_{t_{i-1}}(\boldsymbol\mu+\sigma_{t_i}\boldsymbol\epsilon_{t_i})\,\boldsymbol\epsilon_{t_i}]$.
+Stein's lemma @eq-ch25-stein with $f=\bar V_{t_{i-1}}$ turns this into
+$\sigma_{t_i}\mathbb{E}[\nabla\bar V_{t_{i-1}}(\mathbf{x}_{t_{i-1}})]$.
+Multiplying by $\sigma_{t_i}/(\alpha\Omega)$ gives the claim.
+
+A first-order method that backpropagates the reward through the same
+rollout computes $\nabla_{\mathbf{x}_{t_{i-1}}}r(\mathbf{x}_0)$, whose
+expectation is the same $\nabla\bar V_{t_{i-1}}$. So a policy-gradient
+method, a black-box method that never differentiates $r$, regresses onto
+the *same* target as a method that backpropagates through the reward.
+The two only estimate the target differently. This removes the apparent
+divide between the two columns of @fig-ch25-fragmented.
+
+**Hard and soft value.** The hard value $\bar V_t$ is not the soft value
+$V_t$ of @eq-ch25-value, whose gradient defines $\Psi^{\star}$ in
+@eq-ch25-psistar. In general $\nabla\bar V_t\neq\nabla V_t$, because the
+soft value also accounts for the KL costs that the remaining steps will
+pay. The estimator above, with the KL penalty added separately, is the
+surrogate that existing methods use, and it is the one that RSM unifies.
+The soft counterpart is obtained by replacing the terminal reward with
+the *entropy-augmented return*
+
+$$
+\tilde r_{t_i}=r(\mathbf{x}_0)-\alpha\sum_{k=1}^{i}\mathcal{D}_{\mathrm{KL}}\big(p_{t_k}(\cdot\mid\mathbf{x}_{t_k})\,\|\,p^{\mathrm{ref}}_{t_k}(\cdot\mid\mathbf{x}_{t_k})\big),
+$$
+
+which collects the KL costs of the remaining steps. Then
+[@lee2026rsm, Thm. B.3]
+
+$$
+\frac{\sigma_{t_i}}{\alpha\,\Omega(t_i)}\,\mathbb{E}\big[\tilde r_{t_i}\,\boldsymbol\epsilon_{t_i}\mid\mathbf{x}_{t_i}\big]
+=\frac{1}{\alpha}\nabla_{\mathbf{x}_{t_i}}V_{t_i}(\mathbf{x}_{t_i})=\Psi^{\star}_{t_i}(\mathbf{x}_{t_i}).
+$$ {#eq-ch25-soft-consistency}
+
+*Proof.* Under the optimal policy, the soft value is the expected
+entropy-augmented return,
+$V_{t_{i-1}}(\mathbf{x}')=\mathbb{E}_{P^{\star}}[\tilde r_{t_{i-1}}\mid\mathbf{x}_{t_{i-1}}=\mathbf{x}']$.
+This is the Gibbs principle @eq-ch25-gibbs applied to the remaining path,
+whose optimal value is the log-partition @eq-ch25-value. The two returns
+differ by the KL cost of step $i$,
+$\tilde r_{t_i}=\tilde r_{t_{i-1}}-\alpha\,\mathcal{D}_{\mathrm{KL}}^{(t_i)}(\mathbf{x}_{t_i})$,
+which is fixed given $\mathbf{x}_{t_i}$ and so is uncorrelated with the
+zero-mean $\boldsymbol\epsilon_{t_i}$. Hence, by the tower property and
+Stein's lemma,
+$\mathbb{E}[\tilde r_{t_i}\boldsymbol\epsilon_{t_i}\mid\mathbf{x}_{t_i}] =\mathbb{E}[V_{t_{i-1}}(\mathbf{x}_{t_{i-1}})\boldsymbol\epsilon_{t_i}\mid\mathbf{x}_{t_i}] =\sigma_{t_i}\,\mathbb{E}[\nabla V_{t_{i-1}}(\mathbf{x}_{t_{i-1}})\mid\mathbf{x}_{t_i}]$.
+Multiplying by $\sigma_{t_i}/(\alpha\Omega(t_i))$ gives the second form of
+@eq-ch25-psistar, which equals $\Psi^{\star}_{t_i}$.
+
+### Reading the method table
+
+@fig-ch25-rsm-table lists, for each method, its estimator
+$\widehat\Psi_{t_i}(j,K_i)$, its temporal weight $\gamma$ and its two
+regression weights (@fig-ch25-rsm-table). The estimator notation has four
+parts [@lee2026rsm, Defs. 3.4--3.5].
+
+* **CS or LA.** A *current-state* (CS) estimator evaluates the reward on
+  the Tweedie estimate $\widehat{\mathbf{x}}_{0\mid t_i}$ at the current
+  state. A *lookahead* (LA) estimator first rolls the sampler forward to a
+  later state $\mathbf{x}_{t_j}$, $j<i$, and uses
+  $\widehat{\mathbf{x}}_{0\mid t_j}$ there.
+* **Superscript 1 or 0.** First order, which uses $\nabla r$, or zeroth
+  order, which uses only values of $r$.
+* **$j$, the lookahead depth.** $j=i-1$ is one step ahead. $j=0$ is a full
+  rollout to the clean sample.
+* **$K_i$, the branching width.** The number of continuations averaged at
+  step $t_i$.
+
+Read this way, the rows are short descriptions of each method:
+
+| Method | Estimator | What it means |
+|:---|:---|:---|
+| VGG-Flow, ReFL | $\mathrm{CS},1$ | Reward gradient at the Tweedie estimate. VGG-Flow pulls it back with the full Tweedie Jacobian, ReFL with the identity |
+| SQDF, Residual $\nabla$-DB | $\mathrm{LA},1$, $j=i-1$, $K=1$ | One step ahead, then Tweedie |
+| DRaFT | $\mathrm{LA},1$, $j=0$, $K=1$ | Backpropagation through the full rollout |
+| DRaFT-$K$ | same, only for the last $K$ steps | Truncated backpropagation; zero guidance elsewhere |
+| Adjoint Matching | adjoint $-\mathbf{a}_{t_i}/\alpha$ | Exact full-rollout gradient by a backward ODE |
+| REINFORCE, PPO, GRPO, PCPO | $\mathrm{LA},0$, $j=0$, $K=1$ | One full rollout per sample, reward times noise |
+| BranchGRPO | $\mathrm{LA},0$, $j=0$, $K=b_i$ | Branches the rollout at selected steps |
+| TempFlow-GRPO | $\mathrm{LA},0$, $j=0$, $K=6$ | Six branches per step, $\gamma\propto\sigma_{t_i}$ |
+| GRPO-Guard | $\mathrm{LA},0$, $j=0$, $K=1$ | $\gamma=\sigma_{t_i}\Omega(t_i)/\Delta t_i$, no trust region |
+
+: The method table of @fig-ch25-rsm-table in words [@lee2026rsm, Table 1]. {#tbl-ch25-rsm-rows}
+
+![How existing methods instantiate @eq-ch25-rsm: the value-guidance estimator $\widehat\Psi_{t_i}(j,K_i)$, temporal weight $\gamma(t_i)$, regression weight $C_1(t_i)$ and trust-region weight $C_2(t_i)$. Top: first-order methods, which need $\nabla r$. Bottom: zeroth-order methods, which work with black-box rewards. From Table 1 of @lee2026rsm [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide93-rsm-table.png){#fig-ch25-rsm-table width=90%}
+
+Three patterns stand out. First, every zeroth-order method in the table
+uses the same estimator, a full rollout with one sample. The methods differ
+only in $\gamma$, $K_i$ and $C_2$, and some mechanisms that look essential
+in their papers reduce to a choice of coefficient
+[@lee2026rsm, Sec. 1]. Second, PCPO's reweighting appears as
+$\gamma=w'(t)/w(t)$. It rescales the guidance per timestep, which is how
+the previous section's fix fits into the framework. Third, the
+differences reduce to three choices, the *knobs* of the next sections
+[@lecture-slides-alignment, p. 92]:
+
+1. the **value-guidance estimator** $\widehat\Psi$;
+2. the **guidance strength**, how $\gamma$, $C_1$ and the parameterization
+   combine at each timestep;
+3. **clipping and regularization**, $C_2$ and the clip rule.
+
+## Knob 1: the value-guidance estimator {#sec-ch25-estimator}
+
+### Three axes: order, particles, depth
+
+The two lookahead estimators are built one axis at a time
+[@lecture-slides-alignment, pp. 94--98; @lee2026rsm, Eqs. 14--15]:
+
+$$
+\widehat\Psi^{\mathrm{LA},1}_{t_i}(j,K_i)=\frac{\sigma_{t_i}^2}{\alpha\,\Omega(t_i)}\,\frac{1}{K_i}\sum_{k=1}^{K_i}\nabla_{\mathbf{x}^{(k)}_{t_{i-1}}}r\big(\widehat{\mathbf{x}}^{(k)}_{0\mid t_j}\big),
+\qquad
+\widehat\Psi^{\mathrm{LA},0}_{t_i}(j,K_i)=\frac{\sigma_{t_i}}{\alpha\,\Omega(t_i)}\,\frac{1}{K_i}\sum_{k=1}^{K_i}r\big(\widehat{\mathbf{x}}^{(k)}_{0\mid t_j}\big)\,\boldsymbol\epsilon^{(k)}_{t_i}.
+$$ {#eq-ch25-la-estimators}
+
+Each estimator is a Monte Carlo approximation of an expectation over
+continuations from $\mathbf{x}_{t_i}$. Three choices determine its
+quality:
+
+* **Order.** $\mathbb{E}[\nabla r]$ against $\mathbb{E}[r\,\boldsymbol\epsilon]$.
+  By @eq-ch25-stein the two have the same mean. The first-order form needs a
+  differentiable reward and a backward pass through the reward model and
+  the sampler. In return its variance is usually much lower.
+* **Number of particles $K_i$.** Replacing $\mathbb{E}$ by an average over
+  $K_i$ continuations reduces variance as $1/K_i$, at $K_i$ times the
+  compute.
+* **Rollout depth $j$.** Evaluating the reward on the true endpoint
+  $\mathbf{x}_0$ ($j=0$) is unbiased. Evaluating it on the Tweedie estimate
+  $\widehat{\mathbf{x}}_{0\mid t_j}$ after a shorter rollout is cheaper,
+  but $r(\mathbb{E}[\mathbf{x}_0\mid\mathbf{x}_{t_j}])\neq\mathbb{E}[r(\mathbf{x}_0)\mid\mathbf{x}_{t_j}]$
+  for nonlinear $r$. That Jensen gap is a bias, and it is largest when the
+  posterior over $\mathbf{x}_0$ is wide, that is, at low SNR.
+
+In short, *more particles means more compute and less
+variance; more rollout depth means more compute and less bias*
+[@lecture-slides-alignment, p. 98].
+
+Current-state estimators are the limit $j=i$: no rollout at all, the
+reward gradient at $\widehat{\mathbf{x}}_{0\mid t_i}$. They are the
+cheapest and the most biased at low SNR. VGG-Flow and Residual
+$\nabla$-DB try to remove this bias with a small learned correction
+$g_\phi$. RSM shows that the estimators would be unbiased if $g_\phi$
+captured the Jensen gap exactly [@lee2026rsm, Prop. 3.6]. It also finds
+that in the published methods the learned correction is effectively
+negligible, so the bias remains [@lee2026rsm, App. G.1].
+
+### Bias, variance and compute
+
+Under a fixed compute budget, choosing an estimator is a resource-allocation
+problem [@lecture-slides-alignment, p. 99]. @fig-ch25-tradeoffs shows the
+three levers:
+
+* **Lookahead depth** trades bias for compute. Jumping from $t_j$ to the
+  posterior mean is cheap but biased; rolling out to $t=0$ is unbiased but
+  costs more steps.
+* **Branching** trades variance for compute. Splitting a trajectory into
+  several children at chosen steps, as in BranchGRPO and TempFlow-GRPO
+  [@li2026branchgrpo; @he2025tempflowgrpo], averages out the noise of the
+  continuation.
+* **Stochasticity locality** also trades variance for compute. Injecting
+  noise only at selected steps and integrating the ODE elsewhere, as in
+  TempFlow-GRPO's mixed SDE-ODE sampling, makes the remaining value easier
+  to predict. Unlike branching, this changes the stochastic control problem
+  itself, not only the estimate of its solution [@lee2026rsm, Sec. 3.2].
+
+![Three levers of estimator design. (i) Lookahead depth: stop at $t_j$ and use the posterior mean (red), or roll out further. (ii) Branching: split the rollout into several children to average out variance. (iii) Stochasticity locality: keep only a few steps stochastic (SDE) and integrate the rest deterministically (ODE). After Fig. 2 of @lee2026rsm [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide99-estimator-tradeoffs.png){#fig-ch25-tradeoffs width=80%}
+
+For the zeroth-order estimator, the variance can be written down. With
+independent continuations [@lee2026rsm, Eq. 19],
+
+$$
+\mathrm{Cov}\big(\widehat\Psi^{\mathrm{LA},0}_{t_i}\mid\mathbf{x}_{t_i}\big)
+=\frac{1}{K_i}\Big(\frac{\sigma_{t_i}}{\alpha\,\Omega(t_i)}\Big)^2
+\mathrm{Cov}\big(r(\mathbf{x}_0)\,\boldsymbol\epsilon_{t_i}\mid\mathbf{x}_{t_i}\big).
+$$ {#eq-ch25-zo-var}
+
+This follows from @eq-ch25-la-estimators: the estimator is a constant times
+the average of $K_i$ independent copies of $r\,\boldsymbol\epsilon_{t_i}$,
+and averaging $K_i$ independent copies divides the covariance by $K_i$.
+The prefactor depends on the timestep. At a fixed $K_i$, some timesteps
+are intrinsically noisier than others, so a fixed compute budget should
+not be spread uniformly. The depth-versus-particles choice is
+quantitative too. Let $D$ be the number of network evaluations in one
+continuation and $B=K_iD$ the budget spent at a timestep on $K_i$ of
+them. The mean squared error of $\widehat\Psi_{t_i}$ is its squared bias
+plus the trace of its covariance, so with $b(D)$ the bias at depth $D$
+and $\nu(D)$ the single-continuation variance,
+
+$$
+\mathbb{E}\big\|\widehat\Psi_{t_i}-\Psi^{\star}_{t_i}\big\|^2
+\approx b(D)^2+\frac{\nu(D)}{K_i}=b(D)^2+\frac{D\,\nu(D)}{B}.
+$$ {#eq-ch25-budget-mse}
+
+A deeper continuation lowers the bias $b(D)$ but, at fixed $B$, buys
+fewer particles and inflates the variance term, so more depth is not
+always better. This is the starting point of the case study
+later in the chapter. One variance reduction is free. Subtracting a
+baseline $b$ from the reward leaves the mean unchanged, because
+$\mathbb{E}[\boldsymbol\epsilon_{t_i}]=0$, but it removes the part of
+$r\,\boldsymbol\epsilon$ that comes from the reward's overall level. GRPO's
+group-mean subtraction is exactly this control variate
+[@lee2026rsm, Sec. 4]. The group mean is not variance-optimal, though.
+Among constant baselines $b$, the one that minimizes the variance of
+$(r-b)\,\boldsymbol\epsilon_{t_i}$ is
+$b_\star=\mathbb{E}[r(\mathbf{x}_0)\,\boldsymbol\epsilon_{t_i}^2]$, still
+leaving the mean unchanged since $\mathbb{E}[\boldsymbol\epsilon_{t_i}]=0$;
+for a scalar quartic reward $r(x_0)=-x_0^4$ with posterior
+$x_0\sim\mathcal N(x,\sigma^2)$ this is
+$b_\star=-(x^4+18x^2\sigma^2+15\sigma^4)$. Taking the baseline over the
+*same* finite group that forms the estimator correlates the two, so for
+$G$ iid samples the expected estimator is scaled by $(G-1)/G$.
+
+### A toy comparison
+
+To compare estimators against a known truth, RSM uses a two-dimensional
+toy problem: a reference made of three Gaussians and the linear reward
+$r(\mathbf{x}_0)=x_{0,1}/2+3$. The tilted target is again a Gaussian
+mixture, and the exact value gradient is the difference of two known scores
+[@lee2026rsm, App. E.1]. @fig-ch25-toy shows the problem and the error of
+each estimator against the number of samples, at a high-SNR and a low-SNR
+timestep [@lecture-slides-alignment, pp. 100--101]. At high SNR
+($\bar\alpha_t=0.996$), first-order estimators are almost exact. The
+zeroth-order estimator without a control variate is still far off at
+$2^{16}$ samples. At low SNR ($\bar\alpha_t=0.01$), the first-order estimators
+level off at a fixed error, their bias. The zeroth-order estimator with a
+control variate falls below that level after about $2^5$ to $2^6$ samples. In
+short, *first-order bias dominates at low SNR; zeroth-order
+variance dominates at high SNR.*
+
+![RSM's toy problem. Left: the reference $p^{\mathrm{ref}}_0$ (three Gaussians) and the tilted $p^{\star}_0$ under the linear reward (color), which moves mass toward the high-reward mode. Right: RMSE against the true value guidance at a high-SNR step ($\bar\alpha_t=0.996$) and a low-SNR step ($\bar\alpha_t=0.01$). Shown are zeroth-order (ZO) estimators with and without a control variate and two first-order (FO) estimators: the Tweedie gradient and SQDF's two-step ODE estimate. From Fig. 2 of @lee2026rsm [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide100-101-toy.png){#fig-ch25-toy width=100%}
+
+The same behaviour can be reproduced in one dimension with exact
+posteriors, so nothing is learned and every error comes from the estimator
+(@fig-ch25-estimators-1d). Take
+$p^{\mathrm{ref}}_0=\frac12\mathcal N(-2,0.5^2)+\frac12\mathcal N(2,0.5^2)$
+on the path @eq-ch25-path. Use the nonlinear reward
+$r(x_0)=2+\tanh x_0$, and the target
+$g(x)=\partial_x\,\mathbb{E}[r(\mathbf{x}_0)\mid\mathbf{x}_t=x]$. The
+first-order estimator is the current-state Tweedie gradient
+$\partial_x\,r(\widehat x_{0\mid t}(x))$. The zeroth-order estimator
+averages $r(x_0^{(k)})\,\partial_x\log p(x_0^{(k)}\mid x)$ over $K$
+posterior samples, the score-function form of
+@eq-ch25-la-estimators. At $t=0.1$ the posterior over $x_0$ is narrow:
+Tweedie is within about 1% of the truth, while the zeroth-order estimate
+must divide by $t^2$ and stays noisy even at $K=4096$ without centering.
+At $t=0.8$ the posterior covers both modes, and
+$r(\mathbb{E}[x_0])$ is a poor proxy for $\mathbb{E}[r(x_0)]$. The Tweedie
+gradient is then off by 77%, a bias no number of samples removes, while
+the centered zeroth-order estimate drops below 10% error at about a
+hundred samples.
+
+![First-order against zeroth-order estimates of the value gradient on a one-dimensional toy problem with exact posteriors. Relative RMSE over states $x_t\sim p_t$ against the number of samples $K$. Dashed: the first-order (Tweedie) estimate, which is deterministic, so its error is pure bias. Green and blue: the zeroth-order estimate without and with reward centering. At high SNR (left) the first-order estimate is nearly exact and the zeroth-order one is very noisy. At low SNR (right) the first-order bias dominates and the zeroth-order estimate overtakes it after a few samples. Own computation; script in `code/ch25/fig_estimators_1d.py`.](figures/lec24/Shayan11780-estimators-1d.png){#fig-ch25-estimators-1d width=100%}
+
+RSM draws three practical conclusions from the toy problem
+[@lee2026rsm, Sec. 5.1]:
+
+* **The least biased estimator is not always the best.** Under finite
+  compute, a shallower lookahead can be more accurate than an unbiased full
+  rollout, because averaging over the posterior lowers variance.
+* **A single sample is too noisy.** Once branching is used at all, the
+  exact split pattern matters much less.
+* **Subtracting the sample mean reduces variance substantially**, at no
+  cost.
+
+These conclusions explain the design of the end-to-end experiments. A
+first-order redesign should move the reward gradient to clean samples and
+put more weight on low-SNR timesteps, where the Tweedie bias was hurting.
+A zeroth-order redesign should spend its branching budget where
+@eq-ch25-zo-var says variance is largest. Both are a matter of how
+strongly each timestep is pushed, which is the second knob.
+
+## Knob 2: guidance strength $h(t)$ {#sec-ch25-strength}
+
+### One number per timestep
+
+The estimator decides *what* direction the guidance points in. The
+coefficients $\gamma$, $C_1$ and the network's parameterization decide
+*how hard* each timestep is pushed. RSM collects them into one number.
+Write the network output as $g\in\{\boldsymbol\epsilon,\mathbf{v}\}$ and use
+the conversion factor of @eq-ch25-delta,
+$s^{\theta}-s^{\mathrm{ref}}=-\delta(t)(g^{\theta}-g^{\mathrm{ref}})$. With
+this, the gradient @eq-ch25-rsm-grad becomes, in terms of the network
+output [@lee2026rsm, Eqs. 21--23]:
+
+$$
+\begin{aligned}
+\nabla_\theta\mathcal{L}&=2\,\mathbb{E}\big[J_\theta(g^{\theta}_{t_i})^{\top}\widetilde G\big],\\
+\widetilde G&=h(t_i)\,\widehat{\nabla r}(\mathbf{x}_{t_i})
++\delta(t_i)^2C_1(t_i)\Big((g^{\theta}_{t_i}-g^{\mathrm{ref}}_{t_i})+C_2(t_i)\,(g^{\theta}_{t_i}-g^{\theta^\dagger}_{t_i})\Big),
+\end{aligned}
+$$ {#eq-ch25-hgrad}
+
+$$
+h(t_i)=\delta(t_i)\,C_1(t_i)\times
+\begin{cases}
+\gamma(t_i)/\alpha & \text{(current-state estimators)},\\[2pt]
+\gamma(t_i)\,\sigma_{t_i}^2/\big(\alpha\,\Omega(t_i)\big) & \text{(lookahead estimators)}.
+\end{cases}
+$$ {#eq-ch25-h}
+
+**Derivation.** Since $s^{\theta}=s^{\mathrm{ref}}-\delta(g^{\theta}-g^{\mathrm{ref}})$,
+the score Jacobian is $-\delta\,J_\theta(g^{\theta})$, so
+$\nabla_\theta\mathcal L=2\mathbb{E}[J_\theta(g^{\theta})^{\top}(-\delta G)]$
+with $G$ from @eq-ch25-rsm-grad. Expanding $-\delta G$ term by term turns
+each score difference into $-\delta$ times an output difference, which
+gives the $\delta^2C_1$ terms. The guidance term becomes
+$\delta\,C_1\gamma\widehat\Psi$. A current-state estimator has
+$\widehat\Psi=\widehat{\nabla r}/\alpha$, and a lookahead estimator has
+$\widehat\Psi=\frac{\sigma_{t_i}^2}{\alpha\Omega(t_i)}\widehat{\nabla r}$
+by @eq-ch25-la-estimators. This gives the two cases of @eq-ch25-h.
+
+Here $\widehat{\nabla r}$ is the reward-gradient signal that the estimator
+delivers. For a lookahead estimator it is an estimate of the value gradient
+$\mathbb{E}[\nabla_{\mathbf{x}_{t_{i-1}}}\bar V_{t_{i-1}}]$ by
+@eq-ch25-consistency, whether or not $\nabla r$ is ever computed. So $h$
+is the effective step size on the reward signal at timestep $t_i$, after
+temporal weighting and parameterization are accounted for. RSM calls it the
+*normalized influence metric* [@lee2026rsm, Sec. 4;
+@lecture-slides-alignment, p. 103].
+
+For the policy-gradient rows of @fig-ch25-rsm-table, $C_1=\alpha\Omega^2/(2\sigma^2)$
+and the formula simplifies. Substituting into the lookahead case of
+@eq-ch25-h,
+$\delta\cdot\frac{\alpha\Omega^2}{2\sigma^2}\cdot\frac{\gamma\sigma^2}{\alpha\Omega}$,
+the $\alpha$ and $\sigma^2$ cancel and one $\Omega$ remains:
+
+$$
+h(t_i)=\tfrac12\,\gamma(t_i)\,\delta(t_i)\,\Omega(t_i).
+$$ {#eq-ch25-h-pg}
+
+$\Omega(t_i)$ is the coefficient of the score in the step mean. For an
+Euler step it is proportional to the step length $\Delta t_i$, as the
+derivation of @eq-ch25-kernel showed. So a plain
+policy gradient ($\gamma=1$) pushes each timestep in proportion to its
+step length times the parameterization factor $\delta$. Nobody chose this
+schedule. It is inherited from the sampler. This is the same observation
+that led PCPO to make credit proportional to $\Delta t_i$
+(@sec-ch25-pcpo). Every other method in the table changes $h$ through
+$\gamma$.
+
+### What existing methods do
+
+@fig-ch25-h plots $h(t)$ for representative methods
+[@lecture-slides-alignment, pp. 103--105; @lee2026rsm, Fig. 1]. The two
+families behave in opposite ways, and the knob-1 analysis explains why.
+
+* **First-order methods suppress low-SNR timesteps.** Residual
+  $\nabla$-DB and SQDF on diffusion and VGG-Flow on flow matching have $h$
+  decreasing toward $t=1$, by two to four orders of magnitude for
+  Residual $\nabla$-DB. These are the timesteps where the Tweedie
+  estimate is most biased (@fig-ch25-estimators-1d, right).
+* **Zeroth-order methods suppress high-SNR timesteps.** DDPO, PCPO,
+  Flow-GRPO, TempFlow-GRPO and GRPO-Guard have $h$ smallest near $t=0$.
+  GRPO-Guard goes furthest: below $10^{-6}$ at the cleanest step,
+  rising above $10^{-1}$ at the noisiest. These are the timesteps where
+  the reward-times-noise estimator is noisiest (@eq-ch25-zo-var and
+  @fig-ch25-estimators-1d, left).
+
+![Guidance strength $h(t)$ of @eq-ch25-h for representative methods. Left: diffusion models. Right: flow-matching models. First-order methods (Residual $\nabla$-DB, SQDF, VGG-Flow) reduce $h$ toward $t=1$ (low SNR). Zeroth-order methods (DDPO, PCPO, Flow-GRPO, TempFlow-GRPO, GRPO-Guard) reduce it toward $t=0$ (high SNR). From Fig. 1 of @lee2026rsm [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide103-guidance-strength.png){#fig-ch25-h width=95%}
+
+The pattern is that *existing methods suppress guidance at
+unreliable timesteps* [@lecture-slides-alignment, pp. 104--105]. Each
+family has learned, often through hyperparameter search, to turn the
+volume down where its own estimator is bad. Read through RSM, this
+suppression is a choice of $\gamma(t)$. Nothing in the objective requires
+it.
+
+### Suppress or repair?
+
+Turning a timestep down is not free. Every timestep of the sampler
+contributes to the final image. A timestep with $h\approx0$ is never
+fine-tuned, and the model keeps its reference behaviour there. The
+alternative is to repair the estimator at those timesteps. The two
+families need different repairs, because their estimators fail for
+different reasons [@lee2026rsm, Secs. 1 and 5.2]:
+
+* **First order.** The bias at low SNR comes from evaluating $\nabla r$ on
+  a blurry Tweedie estimate. RSM's redesign evaluates the reward gradient
+  on clean samples, a deeper lookahead, which removes most of that bias.
+  It then moves optimization strength back to the low-SNR timesteps that
+  the original methods suppressed.
+* **Zeroth order.** The variance at high SNR falls as $1/K_i$
+  (@eq-ch25-zo-var). RSM's redesign spends more branching budget where the
+  variance is largest, instead of downweighting those steps and clipping
+  them.
+
+The paper's verdict is in the title of its Fig. 3: *improving high-SNR
+timesteps is better than merely suppressing them*. The GenEval case study
+puts this into practice.
+
+## Knob 3: regularization and clipping {#sec-ch25-regularization}
+
+### What clipping does in RSM form
+
+The third knob is how an update is kept close to the policy that produced
+the data. RSM writes the clipped objective of PPO, GRPO and PCPO in the
+same form as everything else [@lee2026rsm, App. C;
+@lecture-slides-alignment, p. 107]. For each sample and timestep:
+
+$$
+\mathcal{L}=
+\begin{cases}
+\mathbb{E}\Big[C_1(t_i)\,\underbrace{\big\|s^{\theta}_{t_i}-s^{\mathrm{ref}}_{t_i}\big\|^2}_{\text{anchor}}\Big]
+& \text{if clipped},\\[10pt]
+\mathbb{E}\Big[C_1(t_i)\Big(\underbrace{\big\|s^{\theta}_{t_i}-(s^{\mathrm{ref}}_{t_i}+\gamma(t_i)\widehat\Psi_{t_i})\big\|^2}_{\text{guidance}}
++C_2(t_i)\underbrace{\big\|s^{\theta}_{t_i}-s^{\theta^\dagger}_{t_i}\big\|^2}_{\text{anchor}}\Big)\Big]
+& \text{otherwise}.
+\end{cases}
+$$ {#eq-ch25-clip-rsm}
+
+This follows from the log-hinge @eq-ch25-loghinge. In the active
+region, the per-step term is $\xi|\widehat A|-\widehat A\log\rho_t$. Together
+with the KL penalty this is the square derived in @sec-ch25-rsm, the
+second line. In the inactive region the hinge is identically zero, so
+only the KL penalty, the first line, remains.
+A step counts as clipped under the condition from the hinge picture,
+@eq-ch25-hinge, with $\log\rho$ as the classifier: either
+$\log\rho_t>\xi$ and $\widehat A\ge0$, or $\log\rho_t<-\xi$ and
+$\widehat A\le0$. In words, once a step has moved far enough in the
+direction its advantage asks for, its guidance and its trust-region term
+are switched off ($\gamma\leftarrow0$, $C_2\leftarrow0$). Only the pull
+toward the reference remains. Otherwise the step is regressed toward the
+guided target and held near the old policy by the $C_2$ term.
+
+The two mechanisms in @eq-ch25-clip-rsm act as trust regions. They limit
+how far one batch of off-policy data can move the model.
+
+* **The quadratic anchor $C_2$.** For PPO and GRPO it is not a design
+  choice. It is the quadratic term of the Gaussian log-ratio
+  (@eq-ch25-logratio), and @sec-ch25-rsm derived $C_2=r(\mathbf{x}_0)/\alpha$.
+  Its strength is proportional to the sample's reward. With the
+  group-normalized advantage $\widehat A$ in place of $r$, it becomes
+  $C_2=\widehat A/\alpha$, which is negative for below-average samples.
+  For those samples the quadratic term is no longer a penalty: it pushes
+  away from the old policy, together with the guidance. The trust region
+  for them comes from the clip switch alone.
+* **The clip switch.** It is a per-sample, per-step on/off rule. What it
+  measures, $\log\rho_t$, depends on the timestep, as the next paragraph
+  shows.
+
+In short, *off-policy updates are heuristically regularized*
+[@lecture-slides-alignment, p. 107].
+
+### Why one threshold does not fit all timesteps
+
+The distribution of $\log\rho_t$ under the old policy follows from
+@eq-ch25-logratio. With $\Delta$ the change of the step mean and
+$\boldsymbol\epsilon\sim\mathcal N(0,I)$ the rollout noise,
+$\Delta\cdot\boldsymbol\epsilon/\sigma$ is Gaussian with variance
+$\|\Delta\|^2/\sigma^2$. So, with $k=\|\Delta\|/\sigma_{t_i}$,
+
+$$
+\log\rho_t\sim\mathcal N\big(-\tfrac12k^2,\;k^2\big),\qquad
+\mathbb{E}[\log\rho_t]=-\tfrac12k^2=-\mathcal{D}_{\mathrm{KL}}\big(p^{\theta^\dagger}_{t_i}\,\|\,p^{\theta}_{t_i}\big).
+$$ {#eq-ch25-logratio-dist}
+
+Two consequences follow (@fig-ch25-logratio-clip).
+
+1. **The spread depends on the timestep.** One parameter update changes
+   the step mean by roughly $\Omega(t_i)$ times the score change, but $k$
+   divides it by $\sigma_{t_i}$. The same update therefore produces
+   ratios that stay well inside $[-\xi,\xi]$ at some timesteps and are
+   clipped almost always at others. In Flow-SDEs this becomes extreme near
+   $t\approx0$, where nearly all samples are clipped
+   [@wang2025grpoguard; @lee2026rsm, App. G]. Clipped samples contribute
+   no guidance, so the effective batch shrinks [@lee2026pcpo].
+2. **The distribution is shifted left.** Its mean is minus the per-step
+   KL divergence, so it lies below zero once the policy has moved. The
+   negative side crosses $-\xi$ more often than the positive side crosses
+   $+\xi$. Steps with $\widehat A<0$ get clipped, while steps with
+   $\widehat A>0$ that should be clipped are not. Overconfident positive
+   updates go unchecked.
+
+![The log-ratio under the old policy and what clipping sees, from @eq-ch25-logratio-dist. (a) The same change of the network, seen at steps with different $\sigma_{t_i}$. The distribution widens and its mean (dotted) moves left as $k=\|\Delta\|/\sigma_{t_i}$ grows. The shaded band is the unclipped region $|\log\rho|\le\xi$. (b) The fraction of steps that cross each side of the band. Once $k$ is comparable to $\xi$, the left side, which clips negative-advantage updates, is crossed far more often than the right side, which clips positive-advantage updates. We use $\xi=0.2$ for visibility; diffusion and flow GRPO implementations use thresholds as tight as $10^{-4}$ [@lee2026rsm, App. C]. Own computation; script in `code/ch25/fig_logratio_clip.py`.](figures/lec24/Shayan11780-logratio-clip.png){#fig-ch25-logratio-clip width=100%}
+
+GRPO-Guard [@wang2025grpoguard] observes both effects empirically. The
+ratio's mean falls below 1, and its variance differs strongly across
+timesteps. It links them to *implicit over-optimization*. The proxy reward
+keeps rising while an independent gold score falls, because positive
+updates are never clipped (@fig-ch25-grpoguard). Its fix has two parts.
+*Ratio normalization* centers and rescales the log-ratio at each step,
+$\sigma_{t_i}(\log\rho_t-\mathbb{E}[\log\rho_t])$, before the clip test.
+This removes the shift and equalizes the spread. *Gradient reweighting*
+divides each step's policy term by $\Delta t_i$, so that no range of noise
+levels dominates. In RSM form, the reweighting is the $\gamma$ entry in
+@fig-ch25-rsm-table, and the method effectively runs with $C_2=0$
+[@lee2026rsm, App. C].
+
+![Implicit over-optimization. During Flow-GRPO training on an OCR reward (proxy score, solid red), an independent PickScore (gold score, dotted red) peaks early and then declines steadily. GRPO-Guard (green) reaches a similar proxy score while keeping the gold score much higher. From Fig. 1 of @wang2025grpoguard.](figures/lec24/Shayan11780-grpoguard-overoptimization.png){#fig-ch25-grpoguard width=55%}
+
+### Trust regions are heuristics
+
+RSM's reading of the evidence is that both the $C_2$ penalty and clipping
+are heuristics, not essential parts of the objective
+[@lee2026rsm, App. G].
+
+* GRPO-Guard runs with $C_2=0$ and stays stable, so the anchor to the old
+  policy can sometimes be dropped.
+* Other work reports that removing clipping does not hurt in some settings.
+  RSM finds that in some Flow-GRPO settings, simply widening the clip range
+  destabilizes training.
+* PCPO notes that PPO-style clipping can shrink the effective batch and
+  hurt performance.
+
+So the knob cannot simply be removed. But the way it is usually set is
+not principled. RSM's own fix makes the clip test *timestep-fair*. It
+moves the timestep-dependent scale $1/\sigma_{t_i}^2$ outside the
+clipping operator, so the same threshold $\xi$ means the same size of
+model change at every step [@lee2026rsm, Eq. 24]. This is the first step
+of the case study in the next section.
+
+All three knobs are now in place. The estimator sets the direction of
+guidance, $h(t)$ sets its strength at each timestep, and the trust region
+limits how far one batch can move the model. Every method in
+@fig-ch25-rsm-table is a particular setting of these three knobs.
+
+## Case study: redesigning GRPO for GenEval {#sec-ch25-case-study}
+
+The three knobs are not only a way to read existing methods. Once a
+method is written in the form of @eq-ch25-rsm, each knob can be changed
+on its own, and the analysis of the previous three sections says which
+way to turn it. Here is one such redesign, of
+a zeroth-order GRPO method for flow models trained on the GenEval reward
+[@lecture-slides-alignment, pp. 108--111; @lee2026rsm, Sec. 5.2 and
+App. E.2].
+
+### The starting point
+
+The baseline is TempFlow-GRPO [@he2025tempflowgrpo] on Stable Diffusion
+3.5 Medium [@esser2024sd3]. In RSM form (@fig-ch25-rsm-table) it uses a
+centered lookahead estimator of order zero with depth $j=0$. It branches
+the trajectory $K_i=6$ times at each of the nine trained timesteps, and
+its temporal weight is $\gamma\propto\sigma_{t_i}$. Two things stand out
+when this is read through the knobs.
+
+* Its guidance strength $h(t)$ is small near $t=0$
+  (@fig-ch25-case-h). Like the other zeroth-order methods, it turns the
+  volume down at the high-SNR steps, where the reward-times-noise
+  estimator is noisiest.
+* Its branching budget is nevertheless the same at every timestep,
+  $K_i=\mathrm{const}$. It pays for six branches at steps whose updates
+  it then suppresses or clips away.
+
+The diagnosis follows directly: *TempFlow-GRPO suppresses guidance
+at $t_i\approx0$, but maintains $K_i=\mathrm{const}$*
+[@lecture-slides-alignment, p. 108].
+
+### Two easy wins
+
+The redesign makes two changes, plus the timestep-fair clipping of the
+previous section [@lecture-slides-alignment, pp. 109--110; @lee2026rsm,
+App. E.2].
+
+1. **Concentrate $\{K_i\}$ on the $\{t_i\}$ that matter.** Which
+   timesteps matter depends on the reward. GenEval checks object counts,
+   colours, positions and co-occurrence. These are semantic properties,
+   and the semantic layout of an image is fixed in the first, low-SNR
+   steps of sampling. Fine details added at high SNR barely move the
+   score. The redesign therefore uses the branching profile
+   $K=[6,6,8,10,0,0,0,0,0]$, listed from the noisiest step to the
+   cleanest. The budget goes to the first four steps, and grows toward
+   the step where the image layout settles. The five high-SNR steps get
+   no branches at all. The stars in @fig-ch25-case-h mark the timesteps
+   that are still trained.
+2. **Double down on $h(t_i)$.** Instead of TempFlow-GRPO's weight, the
+   redesign uses GRPO-Guard's temporal reweighting
+   [@wang2025grpoguard]. Its $h(t)$ (pink curve) is the most strongly
+   suppressed at high SNR and the largest at low SNR. The strength
+   profile now agrees with the budget profile: the timesteps that
+   receive branches also receive the strongest guidance.
+
+Two further details complete the recipe. The clip test uses the fair
+rule of @sec-ch25-regularization, with the scale $1/\sigma_{t_i}^2$
+outside the clipping operator. At the non-branching timesteps, the model
+is still anchored to the reference by a KL penalty
+$\|s^{\theta}_{t_i}-s^{\mathrm{ref}}_{t_i}\|^2$. This penalty is
+evaluated along ODE trajectories, so the anchor needs no extra sampling.
+The KL strength is $\alpha=0.004$, and, as in GRPO, the group-normalized
+advantage $\widehat A$ replaces the raw reward.
+
+![Left: guidance strength $h(t)$ of Flow-GRPO, TempFlow-GRPO and GRPO-Guard on a log scale. The stars mark the low-SNR timesteps that receive branching budget in the redesign. The arrow points at GRPO-Guard's temporal weighting, which suppresses the high-SNR end most strongly and is adopted by the redesign. Right: GenEval score against training GPU hours for TempFlow-GRPO (blue) and the redesign (red). The baseline curve is reconstructed from the TempFlow-GRPO paper, and its wall-clock time is estimated from the per-step cost. [@lecture-slides-alignment; @lee2026rsm, Fig. 4(a)]](figures/lec24/Shayan11780-slide110-111-geneval.png){#fig-ch25-case-h width=95%}
+
+### Results
+
+The redesigned method reaches a GenEval score of 0.97, with an estimated
+5x reduction in wall-clock training time compared with the reported
+TempFlow-GRPO curve (@fig-ch25-case-h, right)
+[@lecture-slides-alignment, p. 111; @lee2026rsm, Fig. 4(a)]. The
+baseline curve and its per-step time are taken from the TempFlow-GRPO
+paper. The other rewards measured on the same model show that the gain
+carries over beyond GenEval itself.
+
+| Model | GenEval | CLIPScore | PickScore |
+|:---|:---:|:---:|:---:|
+| SD3.5-M (base) | 0.63 | 0.289 | 22.67 |
+| RSM redesign | 0.97 | 0.316 | 22.28 |
+
+: GenEval-trained model evaluated on other rewards [@lee2026rsm, App. F.2]. CLIPScore, a text-image alignment measure, rises with GenEval. PickScore, a human-preference measure, drops slightly. {#tbl-ch25-case-cross}
+
+The same paper also studies *why* the redesign works, on the Aesthetic
+reward where the effect is easier to isolate [@lee2026rsm, Sec. 5.2 and
+App. E.2]. Here the target is visual quality rather than semantics, so
+high-SNR timesteps do matter. Starting from TempFlow-GRPO's
+$K=[6,6,6,6,6,6,6,6,6]$, the authors make clipping fair and then try two
+reallocations of the same total budget. In both, the cleanest step $t_9$
+is switched off: even after reallocation it remains too noisy and too
+heavily clipped to be worth its cost.
+
+* Uniform reallocation, $K=[7,7,7,7,7,7,6,6,0]$.
+* Equal-variance reallocation, $K=[4,5,5,6,7,8,9,10,0]$. The branch count
+  grows toward the high-SNR steps, so that by @eq-ch25-zo-var every step
+  has roughly the same estimator variance.
+
+Uniform reallocation already beats the baseline. Equal-variance
+reallocation is best, with faster reward growth at a comparable
+reward-KL tradeoff. The conclusion matches the one at the end of
+@sec-ch25-strength. Budget should go to timesteps whose guidance can be
+made reliable, not to timesteps whose updates are later suppressed.
+
+Note that the two experiments move the budget in opposite directions.
+On Aesthetic it moves toward high SNR, and on GenEval toward low SNR.
+There is no universal profile. What carries over is the procedure. Write
+the method in RSM form, look at $h(t)$ and $K_i$ together, and ask at
+which timesteps the reward is actually decided. The lesson: *RSM leads to straightforward redesigns, which improve
+efficiency* [@lecture-slides-alignment, p. 111].
+
+## Regression methods without reward gradients {#sec-ch25-regression}
+
+Every method so far uses the reverse-process view. A trajectory is
+sampled with a stochastic sampler, and each step is a Gaussian
+transition whose likelihood, or whose score, is pushed in the direction
+of the guidance. This section covers methods that drop
+this view entirely [@lecture-slides-alignment, pp. 112--119]. Each of
+them repeats one loop.
+
+1. Draw a clean sample $\mathbf{x}_0$ from the current or old model, with
+   any sampler, including a deterministic ODE solver.
+2. Evaluate its reward $r(\mathbf{x}_0)$. The reward may be a black box.
+3. Noise it as in pretraining,
+   $\mathbf{x}_t=(1-t)\mathbf{x}_0+t\boldsymbol\epsilon$, for fresh
+   $t$ and $\boldsymbol\epsilon$.
+4. Take a gradient step on a weighted flow-matching loss at
+   $(\mathbf{x}_t,t)$.
+
+No per-step likelihood, no stored trajectory and no reward gradient is
+needed. Step 3 is justified by the path-space result of
+@sec-ch25-tilted. The optimal process tilts only the endpoint, and keeps
+the reference law of the path given its endpoint. So the pretraining
+noising kernel remains correct after fine-tuning
+[@bergmeister2026ram, Thm. 3.1]. The methods differ in how they weight
+the loss, what they regress onto, and which model they anchor to.
+
+### Background: reward-weighted regression
+
+Fitting $p^{\theta}$ to the tilted target by maximum likelihood gives
+
+$$
+\min_\theta\ \mathcal D_{\mathrm{KL}}\big(p^{\star}\,\|\,p^{\theta}\big)
+=\min_\theta\ -\mathbb{E}_{\mathbf{x}_0\sim p^{\mathrm{ref}}}
+\Big[\tfrac{1}{Z}e^{r(\mathbf{x}_0)/\alpha}\log p^{\theta}(\mathbf{x}_0)\Big]+\mathrm{const},
+$$ {#eq-ch25-rw-mle}
+
+a *reward-weighted MLE* over samples of the reference model. A flow
+model has no tractable $\log p^{\theta}$. Replacing it by the negative
+flow-matching loss, which is the model's native training objective and,
+up to weighting, a bound on the likelihood, gives *reward-weighted
+regression* (RWR):
+
+$$
+\mathcal L_{\mathrm{RWR}}(\theta)=
+\mathbb{E}_{\mathbf{x}_0\sim p^{\mathrm{ref}},\,t,\,\boldsymbol\epsilon}
+\Big[w(\mathbf{x}_0)\,\big\|v^{\theta}_t(\mathbf{x}_t)-v^{\mathrm{fwd}}_t\big\|^2\Big],
+\qquad w(\mathbf{x}_0)=\tfrac1Z e^{r(\mathbf{x}_0)/\alpha}.
+$$ {#eq-ch25-rwr}
+
+In the words of @uehara2024understanding, *RWR is an
+approximation to reward-weighted MLE* [@lecture-slides-alignment,
+p. 118]. At the population level the approximation costs nothing. For
+fixed weights, the minimizer of @eq-ch25-rwr is
+
+$$
+v_t(\mathbf{x})=\frac{\mathbb{E}\big[w(\mathbf{x}_0)\,(\boldsymbol\epsilon-\mathbf{x}_0)\mid\mathbf{x}_t=\mathbf{x}\big]}
+{\mathbb{E}\big[w(\mathbf{x}_0)\mid\mathbf{x}_t=\mathbf{x}\big]},
+$$
+
+which is the marginal velocity of the same noising process started from
+$p^{\mathrm{ref}}w=p^{\star}$. This is exactly $v^{\star}$. Both claims are
+short. For each $\mathbf{x}$, the loss is a weighted least-squares problem
+in the single vector $v_t(\mathbf{x})$, and setting its derivative
+$2\mathbb{E}[w\,(v-(\boldsymbol\epsilon-\mathbf{x}_0))\mid\mathbf{x}_t=\mathbf{x}]$
+to zero gives the ratio above. Under the tilted endpoint, the joint law
+of $(\mathbf{x}_0,\mathbf{x}_t)$ is
+$p^{\mathrm{ref}}(\mathbf{x}_0)w(\mathbf{x}_0)p(\mathbf{x}_t\mid\mathbf{x}_0)$,
+because the noising kernel is unchanged. A conditional expectation under
+this law is the reference conditional expectation reweighted by $w$,
+which is the same ratio. The problems
+are practical. When $\alpha$ is small, the weights $e^{r/\alpha}$ are
+dominated by a few samples, and the variance of the loss explodes. And
+reference samples rarely land where $p^{\star}$ puts its mass.
+
+Both problems are handled by making the method *online*. Sample from the
+current model $p_k$ instead of $p^{\mathrm{ref}}$, with a milder weight,
+and refit. Each round then multiplies the model by $e^{r/\alpha'}$, so
+$p_{k+1}\propto p_k e^{r/\alpha'}$. This is the classical RWR iteration
+from robotics. Advantage-weighted regression (AWR) [@peng2019awr]
+improves it by replacing the return with the advantage, $e^{A/\beta}$
+with $A=r-b$. A baseline that is constant within a group cancels in the
+normalization but reduces the spread of the weights. One warning follows
+from the iteration. After $n$ rounds the model is
+$p^{\mathrm{ref}}e^{nr/\alpha'}$, so online RWR without any anchor keeps
+sharpening past $p^{\star}$. Every method below adds an anchor term
+for this reason.
+
+### DiffusionNFT: online RWR with an old-policy anchor
+
+DiffusionNFT [@zheng2026diffusionnft] starts from a different picture,
+negative-aware fine-tuning. The raw reward of each sample is turned into
+an *optimality probability*
+
+$$
+r=\tfrac12+\tfrac12\,\mathrm{clip}\Big(\frac{r_{\mathrm{raw}}-\mathrm{mean}}{Z_c},\,-1,\,1\Big)\in[0,1],
+$$
+
+where the mean is taken over the samples of one prompt and $Z_c$ is a
+normalizer. The old model's distribution then splits into a positive
+part $\pi^{+}$, weighted by $r$, and a negative part $\pi^{-}$, weighted
+by $1-r$. Their velocities differ from the old velocity in opposite
+directions, which defines an improvement direction $\Delta$
+[@zheng2026diffusionnft, Thm. 3.1].
+
+Two short calculations make this concrete. Write
+$m=\mathbb{E}_{p^{\theta^\dagger}}[r]$, so that
+$\pi^{+}=r\,p^{\theta^\dagger}/m$ and
+$\pi^{-}=(1-r)\,p^{\theta^\dagger}/(1-m)$ mix back to $p^{\theta^\dagger}$.
+Scoring each part with $r$ itself,
+
+$$
+\mathbb{E}_{\pi^{+}}[r]=\frac{\mathbb{E}_{p^{\theta^\dagger}}[r^2]}{m}
+=m+\frac{\operatorname{Var}_{p^{\theta^\dagger}}(r)}{m},
+\qquad
+\mathbb{E}_{\pi^{-}}[r]=m-\frac{\operatorname{Var}_{p^{\theta^\dagger}}(r)}{1-m},
+$$ {#eq-ch25-nft-posreward}
+
+so the split raises the expected reward on $\pi^{+}$ and lowers it on
+$\pi^{-}$. Conditioned on $\mathbf{x}_t$, let $\phi_t$ be the posterior
+weight of $\pi^{+}$ and $\bar v^{\pm}_t$ the velocity fields of
+$\pi^{\pm}$, so that
+$v^{\theta^\dagger}_t=\phi_t\bar v^{+}_t+(1-\phi_t)\bar v^{-}_t$. Then
+
+$$
+\phi_t\big(\bar v^{+}_t-v^{\theta^\dagger}_t\big)
+=(1-\phi_t)\big(v^{\theta^\dagger}_t-\bar v^{-}_t\big),
+$$ {#eq-ch25-nft-direction}
+
+so attraction to $\pi^{+}$ and repulsion from $\pi^{-}$ are one and the
+same direction, the improvement direction $\Delta$.
+
+Instead of training separate
+positive and negative models, DiffusionNFT defines two *implicit*
+velocities from the one trainable network,
+
+$$
+v^{+}_\theta=(1-\beta)\,v^{\theta^\dagger}_t+\beta\,v^{\theta}_t,
+\qquad
+v^{-}_\theta=(1+\beta)\,v^{\theta^\dagger}_t-\beta\,v^{\theta}_t,
+$$
+
+and trains $v^{+}_\theta$ on positive samples and $v^{-}_\theta$ on
+negative ones [@zheng2026diffusionnft, Thm. 3.2]:
+
+$$
+\mathcal L_{\mathrm{NFT}}(\theta)=
+\mathbb{E}_{\mathbf{x}_0\sim p^{\theta^\dagger},\,t,\,\boldsymbol\epsilon}
+\Big[r\,\big\|v^{+}_\theta-v^{\mathrm{fwd}}_t\big\|^2
++(1-r)\,\big\|v^{-}_\theta-v^{\mathrm{fwd}}_t\big\|^2\Big].
+$$ {#eq-ch25-nft}
+
+Equivalently, $r=(1+c)/2$, with
+$c=\mathrm{clip}_1(\widehat A)\in[-1,1]$ a clipped advantage
+[@lecture-slides-alignment, p. 112]. Here $\theta^\dagger$ is the old
+policy, which DiffusionNFT updates as an exponential moving average of
+$\theta$. The parameter $\beta$ plays the role of a guidance strength.
+
+**What the loss really is.** Write $u=v^{\theta}_t-v^{\theta^\dagger}_t$
+for the model's change and $d=v^{\mathrm{fwd}}_t-v^{\theta^\dagger}_t$ for
+the gap between the forward target and the old model. Then
+$v^{+}_\theta-v^{\mathrm{fwd}}_t=\beta u-d$ and
+$v^{-}_\theta-v^{\mathrm{fwd}}_t=-\beta u-d$. Expanding the squares,
+
+$$
+r\|\beta u-d\|^2+(1-r)\|\beta u+d\|^2
+=\beta^2\|u\|^2-2\beta c\,u^\top d+\|d\|^2
+=\beta^2\Big\|u-\frac{c}{\beta}\,d\Big\|^2+\mathrm{const}.
+$$
+
+So @eq-ch25-nft is a single regression with a shifted target
+[@lecture-slides-alignment, p. 112]:
+
+$$
+\mathcal L_{\mathrm{NFT}}(\theta)\equiv
+\mathbb{E}\Big[\beta^2\Big\|v^{\theta}_t-\Big(v^{\theta^\dagger}_t+\frac{c}{\beta}\big(v^{\mathrm{fwd}}_t-v^{\theta^\dagger}_t\big)\Big)\Big\|^2\Big].
+$$ {#eq-ch25-nft-shift}
+
+A sample with a positive clipped advantage pulls the model from the old
+velocity toward its own forward target $\boldsymbol\epsilon-\mathbf{x}_0$.
+A sample with a negative one pushes it away. The population minimizer is
+
+$$
+v^{\theta}_t(\mathbf{x})-v^{\theta^\dagger}_t(\mathbf{x})
+=\frac1\beta\,\mathbb{E}\big[c\,\big((\boldsymbol\epsilon-\mathbf{x}_0)-v^{\theta^\dagger}_t(\mathbf{x})\big)\mid\mathbf{x}_t=\mathbf{x}\big]
+=\frac1\beta\,\mathrm{Cov}\big(c,\ \boldsymbol\epsilon-\mathbf{x}_0\mid\mathbf{x}_t=\mathbf{x}\big),
+$$ {#eq-ch25-nft-fixed}
+
+where the second equality uses
+$v^{\theta^\dagger}_t(\mathbf{x})=\mathbb{E}[\boldsymbol\epsilon-\mathbf{x}_0\mid\mathbf{x}_t=\mathbf{x}]$
+under the old model. The update is the covariance between the reward and
+the forward velocity, among the clean samples that could have produced
+$\mathbf{x}_t$. This reward-velocity covariance will reappear in RAM.
+
+**RWR plus an anchor.** A second way to complete the square splits the
+same loss into two regressions [@lee2026rsm, App. H.2.1]:
+
+$$
+\mathcal L_{\mathrm{NFT}}(\theta)\equiv
+\mathbb{E}\Big[\beta c\,\big\|v^{\theta}_t-v^{\mathrm{fwd}}_t\big\|^2
++\beta(\beta-c)\,\big\|v^{\theta}_t-v^{\theta^\dagger}_t\big\|^2\Big].
+$$
+
+To check it, expand $\|u-d\|^2=\|u\|^2-2u^\top d+\|d\|^2$ with $u-d=v^{\theta}_t-v^{\mathrm{fwd}}_t$
+and $u=v^{\theta}_t-v^{\theta^\dagger}_t$:
+$\beta c\|u-d\|^2+\beta(\beta-c)\|u\|^2=\beta^2\|u\|^2-2\beta c\,u^\top d+\beta c\|d\|^2$.
+Up to the last term, which does not depend on $\theta$, this is the
+expansion of @eq-ch25-nft found above.
+
+With $\beta=1$ and $c=2r-1$, the split reads exactly
+
+$$
+\mathcal L_{\mathrm{NFT}}(\theta)\equiv
+\mathbb{E}\Big[(2r-1)\,\big\|v^{\theta}_{t_i}-v^{\mathrm{fwd}}_{t_i}\big\|^2
++2(1-r)\,\big\|v^{\theta}_{t_i}-v^{\theta^\dagger}_{t_i}\big\|^2\Big].
+$$ {#eq-ch25-nft-exact}
+
+A sample with $r>\frac12$ is pulled toward its forward target. A sample
+with $r<\frac12$ gets a negative weight on the first term and is pushed
+away from it, as in @eq-ch25-nft-shift. Both kinds of sample are held
+near the old policy by the second term. Replacing the signed weight
+$c=2r-1\in[-1,1]$ by the nonnegative weight $r\in[0,1]$, written
+$c\Rightarrow r$, keeps only the pull toward good samples. This gives
+the simplified objective [@lecture-slides-alignment, p. 114]
+
+$$
+\mathcal L^{\mathrm{simple}}_{\mathrm{NFT}}(\theta)=
+\mathbb{E}\Big[\underbrace{r(\mathbf{x}_0)\,\big\|v^{\theta}_{t_i}-v^{\mathrm{fwd}}_{t_i}\big\|^2}_{\text{RWR}}
++\underbrace{(1-r(\mathbf{x}_0))\,\big\|v^{\theta}_{t_i}-v^{\theta^\dagger}_{t_i}\big\|^2}_{\text{regularization}}\Big].
+$$ {#eq-ch25-nft-rwr}
+
+*DiffusionNFT is RWR plus old-policy regularization.* Both forms have
+this structure: a reward-weighted regression onto forward targets, plus
+an anchor to the old policy whose weight grows as the reward falls. The
+anchor is what online RWR was missing. In the exact form
+@eq-ch25-nft-exact, low-reward samples are also pushed away from their
+targets. In the simplified form @eq-ch25-nft-rwr, high-reward samples are
+fitted like pretraining data and low-reward samples mainly hold the model
+at the old policy.
+
+The practical benefits all come from the forward-process form. The loss
+needs only clean samples, so any sampler can produce them, and the
+trajectory does not have to be stored. There is no per-step likelihood
+and hence no SDE sampler. And since guidance is built into $v^{\pm}$,
+the model can be trained and sampled without classifier-free guidance
+(CFG). On SD3.5-M, the GenEval score of the CFG-free model rises from
+0.24 to 0.98 in about 1k GPU hours, while Flow-GRPO reaches 0.95 after
+more than 5k GPU hours with CFG (@fig-ch25-nft-results)
+[@lecture-slides-alignment, p. 113; @zheng2026diffusionnft, Fig. 1a and
+Table 1].
+
+![DiffusionNFT on SD3.5-M. GenEval score against training GPU hours. DiffusionNFT (red) starts from the CFG-free model (0.24), passes the CFG baseline (0.63) almost at once, and reaches 0.98. Flow-GRPO (grey) reaches 0.95, about 25x slower. From Fig. 1a of @zheng2026diffusionnft [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide113-nft-results.png){#fig-ch25-nft-results width=60%}
+
+| SD3.5-M ($512^2$) | GenEval | OCR | PickScore |
+|:---|:---:|:---:|:---:|
+| with CFG (base) | 0.63 | 0.59 | 22.34 |
+| without CFG (start) | 0.24 | 0.12 | 20.51 |
+| DiffusionNFT (CFG-free, multi-reward) | 0.94 | 0.91 | 23.80 |
+
+: DiffusionNFT trained on several rewards at once [@lecture-slides-alignment, p. 113; @zheng2026diffusionnft, Table 1]. The paper reports 3x to 25x wall-clock efficiency over Flow-GRPO. {#tbl-ch25-nft}
+
+### AWM: DDPO is score matching with noisy targets
+
+Advantage Weighted Matching (AWM) [@xue2026awm] reaches a similar loss by
+asking what DDPO's per-step likelihood actually optimizes. Its analysis
+is idealized. It looks at one reverse step at time $t$, at the population
+level, and ignores the discretization error of the sampler.
+
+**Theorem (DDPO is noisy-target DSM** [@xue2026awm, Thm. 2.1 and
+Lemma 2.2]**).** Let $(\mathbf{x}_{t-\Delta t},\mathbf{x}_t)$ follow
+their joint law, which is the same under the forward and the reverse
+process. Maximizing the DDPO per-step log-likelihood
+$\mathbb{E}[\log p^{\theta}(\mathbf{x}_{t-\Delta t}\mid\mathbf{x}_t)]$ has
+the same population minimizers as denoising score matching with the
+*noisy* sample as the target,
+
+$$
+\mathbb{E}\Big[\big\|s^{\theta}_t(\mathbf{x}_t)-\nabla_{\mathbf{x}_t}\log p(\mathbf{x}_t\mid\mathbf{x}_{t-\Delta t})\big\|^2\Big],
+$$
+
+and that is in turn minimized by the true score $\nabla\log p_t$, just as
+in ordinary DSM with the clean target $\mathbf{x}_0$ [@vincent2011].
+
+**Why.** Both objectives are least-squares regressions of
+$s^{\theta}_t(\mathbf{x}_t)$, so their population minimizers are
+conditional means given $\mathbf{x}_t$. For the likelihood, the kernel
+@eq-ch25-kernel gives
+$\log p^{\theta}(\mathbf{x}_{t-\Delta t}\mid\mathbf{x}_t) =-\frac{\Omega^2}{2\sigma^2}\big\|s^{\theta}_t(\mathbf{x}_t)-(\mathbf{x}_{t-\Delta t}-\kappa\mathbf{x}_t)/\Omega\big\|^2+\mathrm{const}$,
+a regression onto a target built from the noisy sample
+$\mathbf{x}_{t-\Delta t}$. Write the forward step as
+$\mathbf{x}_t=a\,\mathbf{x}_{t-\Delta t}+b\,\boldsymbol\eta$. Tweedie's formula
+for this Gaussian step gives
+$\mathbb{E}[\mathbf{x}_{t-\Delta t}\mid\mathbf{x}_t]=(\mathbf{x}_t+b^2s_t(\mathbf{x}_t))/a$.
+In the idealized setting the kernel mean is this posterior mean,
+$\kappa=1/a$ and $\Omega=b^2/a$, and the Euler coefficients agree with
+these to first order in $\Delta t$. Then the likelihood target has
+conditional mean $s_t(\mathbf{x}_t)$, the same as the noisy-target DSM
+target below [@xue2026awm, App. C]. For the DSM step (Lemma 2.2),
+differentiate
+$p_t(\mathbf{x})=\int p(\mathbf{x}\mid\mathbf{x}_s)p_s(\mathbf{x}_s)\,d\mathbf{x}_s$
+and divide by $p_t(\mathbf{x})$:
+
+$$
+\nabla\log p_t(\mathbf{x})=\mathbb{E}\big[\nabla_{\mathbf{x}}\log p(\mathbf{x}\mid\mathbf{x}_s)\mid\mathbf{x}_t=\mathbf{x}\big].
+$$
+
+The conditional mean of the noisy-target DSM target is therefore the
+true score for every $s<t$. The case $s=0$ is Vincent's identity.
+
+With the advantage put back, the gradient of DDPO's $t$-th surrogate at
+the rollout policy is, up to a positive factor, the gradient of an
+*advantage-weighted* DSM loss. So DDPO is already a weighted regression.
+It just regresses onto a worse target. Both conditional scores are
+unbiased for $\nabla\log p_t(\mathbf{x}_t)$, but for $0\le s<t$
+
+$$
+\mathrm{Cov}\big(\nabla\log p(\mathbf{x}_t\mid\mathbf{x}_s)\mid\mathbf{x}_t\big)
+=\mathrm{Cov}\big(\nabla\log p(\mathbf{x}_t\mid\mathbf{x}_0)\mid\mathbf{x}_t\big)
++\kappa_{\mathrm{AWM}}(s,t)\,I,
+$$
+
+with
+
+$$
+\kappa_{\mathrm{AWM}}(s,t)=\frac{(1-t)^2s^2}{t^2\big(t^2(1-s)^2-s^2(1-t)^2\big)}
+$$ {#eq-ch25-awm-kappa}
+
+[@xue2026awm, Thm. 2.3].
+
+**Proof for rectified flow.** From $s$ to $t$ the path is again Gaussian,
+$\mathbf{x}_t=a\,\mathbf{x}_s+b\,\boldsymbol\eta$ with $a=(1-t)/(1-s)$ and
+$b^2=t^2-a^2s^2$. Its score is
+$\nabla\log p(\mathbf{x}_t\mid\mathbf{x}_s)=-(\mathbf{x}_t-a\mathbf{x}_s)/b^2$.
+Apply the identity above with $\mathbf{x}_0$ fixed. Since
+$\mathbf{x}_0\to\mathbf{x}_s\to\mathbf{x}_t$ is Markov, the conditional
+mean of the noisy target given $(\mathbf{x}_t,\mathbf{x}_0)$ is the clean
+target $\nabla\log p(\mathbf{x}_t\mid\mathbf{x}_0)$. The law of total
+covariance then splits the noisy target's covariance into the clean
+target's covariance plus
+$\mathbb{E}[\mathrm{Cov}(\cdot\mid\mathbf{x}_t,\mathbf{x}_0)\mid\mathbf{x}_t]$.
+The noisy target is $a/b^2$ times $\mathbf{x}_s$ plus terms that are fixed
+given $(\mathbf{x}_t,\mathbf{x}_0)$. The bridge variance of
+$\mathbf{x}_s$ between $\mathbf{x}_0$ and $\mathbf{x}_t$ is
+$s^2b^2/t^2$ per dimension, as for any Gaussian conditioning. So the
+extra term is $\frac{a^2}{b^4}\cdot\frac{s^2b^2}{t^2}=\frac{a^2s^2}{b^2t^2}$,
+and substituting $a$ and $b$ gives @eq-ch25-awm-kappa.
+
+The extra term vanishes only for the clean
+target $s=0$, grows with $s$, and blows up as $s\to t$
+(@fig-ch25-awm-kappa). A one-step DDPO target sits close to that blow-up.
+The same paper confirms the effect in pretraining. EDM trained with the
+noisy target $\mathbf{x}_s$ learns in the right direction but reaches a
+given FID much later.
+
+![Extra per-dimension variance $\kappa_{\mathrm{AWM}}(s,t)$ of the noisy-target DSM regression (@eq-ch25-awm-kappa) for rectified flow, against the relative position $s/t$ of the target. Dots mark a DDPO-like target one step back on a 10-step grid, $s=t-0.1$. The clean target $s=0$ used by AWM adds nothing. Own plot; script `code/ch25/fig_awm_kappa.py`.](figures/lec24/Shayan11780-awm-kappa.png){#fig-ch25-awm-kappa width=60%}
+
+**The method.** AWM keeps the advantage weighting and swaps the target
+for the clean one. This changes the RL problem itself. DDPO's state is
+$(c,t,\mathbf{x}_t)$, its action $\mathbf{x}_{t-1}$ and its policy
+$p^{\theta}(\mathbf{x}_{t-1}\mid\mathbf{x}_t,c)$. AWM's state is the
+prompt $c$, its action the whole image $\mathbf{x}_0$, and its policy
+$p^{\theta}(\mathbf{x}_0\mid c)$, whose log-likelihood is replaced by
+the negative flow-matching loss. In the on-policy case, its update is
+that of
+
+$$
+\mathcal L_{\mathrm{AWM}}(\theta)=
+\mathbb{E}_{\mathbf{x}_0\sim p^{\theta^\dagger},\,t,\,\boldsymbol\epsilon}
+\Big[\widehat A(\mathbf{x}_0)\,\big\|v^{\theta}_t(\mathbf{x}_t)-v^{\mathrm{fwd}}_t\big\|^2
++\beta\,w(t)\,\big\|v^{\theta}_t(\mathbf{x}_t)-v^{\mathrm{ref}}_t(\mathbf{x}_t)\big\|^2\Big],
+$$ {#eq-ch25-awm}
+
+with the GRPO advantage $\widehat A$ and a KL penalty to the reference
+[@xue2026awm, Alg. 1]. In code, AWM keeps GRPO's ratio form,
+$-\widehat A\rho$ with $\log\rho$ given by the flow-matching loss, so
+that a ratio to the old policy can be clipped off-policy. On-policy,
+$\rho=1$. Since $\nabla\rho=\rho\,\nabla\log\rho$ and
+$\log\rho=-\|v^{\theta}_t-v^{\mathrm{fwd}}_t\|^2+\mathrm{const}$, the gradient
+of $-\widehat A\rho$ is
+$\widehat A\,\nabla\|v^{\theta}_t-v^{\mathrm{fwd}}_t\|^2$, which is the
+gradient of @eq-ch25-awm. The weight is
+*signed*. A positive advantage pulls the model toward the sample, like
+RWR. A negative advantage pushes it away, which RWR's nonnegative weights
+cannot do.
+
+![AWM pipeline. For each prompt, a group of images is sampled with any sampler. Rewards are turned into advantages, and each image is noised and used in a score-matching loss weighted by its advantage. From Fig. 4 of @xue2026awm [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide116-awm-pipeline.png){#fig-ch25-awm-pipeline width=85%}
+
+| Task (GPU hours) | Flow-GRPO | AWM | Speed-up |
+|:---|:---:|:---:|:---:|
+| SD3.5-M GenEval (to 0.95) | -- | 0.985 (final) | 16.5x |
+| SD3.5-M OCR | 0.89, 415.9 h | 0.92, 21.8 h | 19.1x |
+| SD3.5-M PickScore | 23.01, 956.1 h | 23.11, 27.6 h | 34.7x |
+| FLUX OCR | 343.6 h | 0.95, 40.3 h | 8.5x |
+| FLUX PickScore | 339.2 h | 23.08, 49.8 h | 6.8x |
+
+: AWM against Flow-GRPO: same rewards, an order of magnitude fewer GPU hours [@lecture-slides-alignment, p. 116; @xue2026awm]. {#tbl-ch25-awm}
+
+### RAM: adjoint matching with a REINFORCE adjoint {#sec-ch25-ram}
+
+Reinforce Adjoint Matching (RAM) [@bergmeister2026ram] arrives at a
+similar loss from optimal control rather than from RL. Its starting
+point is the control problem behind Adjoint Matching
+[@domingoenrich2025adjoint]. A control $u_t$ is added to the memoryless
+reference SDE, and one maximizes
+$\mathbb{E}[r(\mathbf{X}^u_0)-\frac12\int_0^1\|u_\tau\|^2d\tau]$. By
+Girsanov's theorem this is KL-regularized reward maximization in path
+space, with the temperature absorbed into $r$.
+
+**Three ingredients.**
+
+1. *Only the endpoint is tilted* [@bergmeister2026ram, Thm. 3.1]. A
+   control is optimal if and only if $\mathbf{X}^u_0\sim p^{\star}$ and
+   the path given its endpoint has the reference law. This is the
+   statement from @sec-ch25-tilted. It means that a clean on-policy
+   sample can be noised analytically, as in pretraining, instead of
+   rolling out the controlled SDE.
+2. *Adjoint matching* [@bergmeister2026ram, Thm. 3.2]. With the value
+   $V^u_t$ of the current control and its gradient, the adjoint
+   $A^u_t=\nabla V^u_t$, a control is optimal if and only if
+   $u_t=-\sigma_tA^u_t$. This is the verification theorem of stochastic
+   optimal control. With quadratic control cost, the Hamilton-Jacobi-Bellman
+   equation contains $\max_u\{\sigma_tu\cdot\nabla V_t-\frac12\|u\|^2\}$,
+   which is attained at a control proportional to $\sigma_t\nabla V_t$. The
+   minus sign comes from integrating the controlled SDE backwards in $t$.
+   Training regresses $u$ onto this target, which is estimated under the
+   current control.
+3. *A REINFORCE adjoint.* The adjoint splits into a reward term and a
+   path-cost correction. Differentiating the reward term naively needs
+   $\nabla r$. The log-derivative trick, the same step that turned
+   @eq-ch25-value into @eq-ch25-reinforce, replaces it by the reward
+   times the score of the backward bridge [@bergmeister2026ram,
+   Eqs. 13--14]:
+
+$$
+A^u_t(\mathbf{x})\approx
+\mathbb{E}\Big[r(\mathbf{X}_0)\,\nabla_{\mathbf{x}}\log p^u_{0\mid t}(\mathbf{X}_0\mid\mathbf{x})\ \Big|\ \mathbf{X}_t=\mathbf{x}\Big].
+$$ {#eq-ch25-ram-adjoint}
+
+The derivation is one line. Write the reward term as
+$\int r(\mathbf{x}_0)\,p_{0\mid t}(\mathbf{x}_0\mid\mathbf{x})\,d\mathbf{x}_0$ and move
+$\nabla_{\mathbf{x}}$ inside: $\nabla_{\mathbf{x}}p_{0\mid t}=p_{0\mid t}\nabla_{\mathbf{x}}\log p_{0\mid t}$.
+
+RAM drops the path-cost correction. At image scale, the estimators that
+keep it are either too noisy or need a backward sweep along a stored SDE
+rollout. The approximation is exact at initialization, where $u\equiv0$,
+and for a Gaussian reference with a linear reward.
+
+**Closing the loop.** The bridge score is available in closed form. By
+Bayes' rule and @eq-ch25-score-velocity, with
+$\boldsymbol\epsilon=(\mathbf{x}_t-(1-t)\mathbf{x}_0)/t$
+[@bergmeister2026ram, Prop. 4.1],
+
+$$
+\nabla_{\mathbf{x}_t}\log p_{0\mid t}(\mathbf{x}_0\mid\mathbf{x}_t)
+=\frac{1-t}{t}\Big(v_t(\mathbf{x}_t)-(\boldsymbol\epsilon-\mathbf{x}_0)\Big).
+$$
+
+Indeed, Bayes' rule gives
+$\nabla\log p_{0\mid t}=\nabla\log p_{t\mid0}-\nabla\log p_t$, because
+$p_0(\mathbf{x}_0)$ does not depend on $\mathbf{x}_t$. The first term is
+$-\boldsymbol\epsilon/t$ and the second is
+$s_t=-(\mathbf{x}_t+(1-t)v_t)/t$, so the difference is
+$(\mathbf{x}_t-\boldsymbol\epsilon+(1-t)v_t)/t$. Finally
+$\mathbf{x}_t-\boldsymbol\epsilon=(1-t)(\mathbf{x}_0-\boldsymbol\epsilon)$.
+
+Control and velocity are related by
+$\sigma_tu_t=2(v^{\theta}_t-v^{\mathrm{ref}}_t)$. To see this, take the
+sampling SDE of the Notation section with $g_t=\sigma_t$ and insert
+$s_t=-(\mathbf{x}_t+(1-t)v_t)/t$. With the memoryless choice
+$\sigma_t^2=2t/(1-t)$ its drift is
+$v_t-\frac{\sigma_t^2}{2}s_t=2v_t+\mathbf{x}_t/(1-t)$. Changing the velocity
+by $v^{\theta}-v^{\mathrm{ref}}$ changes the drift by twice that, and the
+control enters the drift as $\sigma_tu_t$. Substituting this, the
+bridge score and @eq-ch25-ram-adjoint into $u_t=-\sigma_tA_t$ gives
+$v^{\theta}_t-v^{\mathrm{ref}}_t=\frac{\sigma_t^2(1-t)}{2t}\,
+\mathbb{E}[r\,((\boldsymbol\epsilon-\mathbf{x}_0)-v^{\theta}_t)\mid\mathbf{x}_t]$.
+For rectified flow the memoryless schedule has
+$\sigma_t^2=2t/(1-t)$, so the prefactor is exactly one. This yields the
+RAM loss [@lecture-slides-alignment, p. 115; @bergmeister2026ram, Eq. 17]:
+
+$$
+\mathcal L_{\mathrm{RAM}}(\theta)=\mathbb{E}_t\Big[\Big\|v^{\theta}_t(\mathbf{X}_t)
+-\mathrm{sg}\Big(v^{\mathrm{ref}}_t(\mathbf{X}_t)+r(\mathbf{X}_0)\big((\boldsymbol\epsilon-\mathbf{X}_0)-v^{\theta}_t(\mathbf{X}_t)\big)\Big)\Big\|^2\Big]
+$$ {#eq-ch25-ram}
+
+with $\mathbf{X}_0\sim p^{\theta}_0$ drawn from the current model and
+$\mathbf{X}_t=(1-t)\mathbf{X}_0+t\boldsymbol\epsilon$. Here $\mathrm{sg}$ stops gradients, and the endpoint sampling is treated
+as constant. The target is the *pretraining target with a reward
+correction*. It starts from the reference velocity and moves toward the
+sample's forward velocity in proportion to its reward. The reference
+velocity appears explicitly in the target, so the anchor to
+$p^{\mathrm{ref}}$ is built in.
+
+![RAM training. (1) A clean endpoint $X_0$ is drawn with an ODE sampler. (2) Its reward is evaluated. (3) It is noised as in pretraining to $X_t$. (4) The parameters are updated with the gradient of @eq-ch25-ram. No SDE rollout is needed. From Fig. 2 of @bergmeister2026ram [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide115-ram-diagram.png){#fig-ch25-ram-diagram width=70%}
+
+**What RAM converges to.** At the fixed point of @eq-ch25-ram,
+
+$$
+v^{\theta}_t(\mathbf{x})-v^{\mathrm{ref}}_t(\mathbf{x})
+=\mathbb{E}\Big[r(\mathbf{X}_0)\big((\boldsymbol\epsilon-\mathbf{X}_0)-v^{\theta}_t(\mathbf{x})\big)\ \Big|\ \mathbf{X}_t=\mathbf{x}\Big],
+\qquad \mathbf{X}_0\sim p^{\theta}_0 .
+$$ {#eq-ch25-ram-fixed}
+
+Since $v^{\theta}_t(\mathbf{x})$ is the conditional mean of
+$\boldsymbol\epsilon-\mathbf{X}_0$ under the model, the right side is the
+conditional covariance $\mathrm{Cov}(r,\boldsymbol\epsilon-\mathbf{X}_0\mid\mathbf{X}_t=\mathbf{x})$.
+This is the reward-velocity covariance of @eq-ch25-nft-fixed. DiffusionNFT
+measures it relative to the old policy and RAM relative to the
+reference. How close is this fixed point to $v^{\star}$? Tilt the
+reference gradually, $p^{\lambda}_0\propto p^{\mathrm{ref}}_0e^{\lambda r}$
+for $\lambda\in[0,1]$. Then [@bergmeister2026ram, Lemma 4.2]
+
+$$
+v^{\star}_t(\mathbf{x})-v^{\mathrm{ref}}_t(\mathbf{x})
+=\int_0^1\mathrm{Cov}_{\lambda}\big(r(\mathbf{X}_0),\,\boldsymbol\epsilon-\mathbf{X}_0\mid\mathbf{X}_t=\mathbf{x}\big)\,d\lambda .
+$$ {#eq-ch25-ram-path}
+
+**Proof.** The noising kernel does not depend on $\lambda$, so
+$p^{\lambda}(\mathbf{x}_0\mid\mathbf{x}_t)\propto p^{\mathrm{ref}}(\mathbf{x}_0\mid\mathbf{x}_t)\,e^{\lambda r(\mathbf{x}_0)}$
+and $v^{\lambda}_t(\mathbf{x})=\mathbb{E}_{\lambda}[\boldsymbol\epsilon-\mathbf{X}_0\mid\mathbf{X}_t=\mathbf{x}]$.
+Differentiating a mean under an exponential tilt gives a covariance:
+$\partial_\lambda\mathbb{E}_{\lambda}[f]=\mathbb{E}_{\lambda}[fr]-\mathbb{E}_{\lambda}[f]\,\mathbb{E}_{\lambda}[r]$.
+With $f=\boldsymbol\epsilon-\mathbf{X}_0$ this is the integrand.
+Integrating from $\lambda=0$, where $v^0=v^{\mathrm{ref}}$, to $\lambda=1$,
+where $v^1=v^{\star}$, gives @eq-ch25-ram-path.
+
+The exact answer averages the covariance along the tilting path. RAM
+evaluates it once, at the end of the path. The two agree exactly when
+$v^{\lambda}$ is linear in $\lambda$, as for a Gaussian reference with a
+linear reward. In general they agree to first order in the reward: scale
+$r\mapsto\eta r$, and both reduce to $\eta\,\mathrm{Cov}_{\mathrm{ref}}$
+as $\eta\to0$. The worked example at the end of the chapter checks the
+Gaussian case by hand.
+
+**Why it is fast.** Each endpoint costs one ODE sample and one reward
+query. It is then reused for $K=8$ independent noise draws, giving
+training states that are conditionally independent given the endpoint.
+An SDE rollout instead gives strongly correlated states along one
+trajectory. RAM's per-step cost is close to Flow-GRPO's, 0.66 against
+0.70 GPU hours per step on GenEval, so its savings in steps carry over
+to wall-clock time [@bergmeister2026ram, Sec. 6].
+
+| Task | RAM | DiffusionNFT | AWM | Flow-GRPO |
+|:---|:---:|:---:|:---:|:---:|
+| GenEval | 0.97 @ 270 | 0.95 @ 900 | 0.83 @ 300 | 0.95 @ >5k |
+| OCR | 0.97 @ 60 | 0.96 @ 100 | 0.97 @ 200 | 0.92 @ 1.2k |
+| PickScore | 23.67 @ 300 | 23.29 @ 1.4k | 23.39 @ 1k | 23.31 @ >3k |
+
+: Reward reached and training steps needed on SD3.5-M [@lecture-slides-alignment, p. 117; @bergmeister2026ram, Table 2]. RAM is evaluated with CFG; DiffusionNFT and AWM are retrained and evaluated without it. All methods use 48 prompts per step, which is fewer than in the AWM paper, so AWM's numbers are lower than originally reported. {#tbl-ch25-ram}
+
+![GenEval accuracy against training steps for DiffusionNFT, AWM and RAM on SD3.5-M. The lighter curves show DiffusionNFT and AWM evaluated with CFG, which lowers their reward. RAM remains compatible with CFG and is plotted with it. From @bergmeister2026ram [@lecture-slides-alignment].](figures/lec24/Shayan11780-slide117-ram-curves.png){#fig-ch25-ram-curves width=60%}
+
+Compared with Flow-GRPO itself, RAM reaches Flow-GRPO's peak training
+reward in about 50x fewer steps on GenEval (peak 0.95), 48x fewer on OCR
+(peak 0.92) and 34x fewer on PickScore (peak 23.31). On GenEval it
+reaches 0.90 in 75x fewer steps [@bergmeister2026ram, Sec. 6, Fig. 1].
+Each ratio compares the step at which RAM first reaches Flow-GRPO's peak
+with the step at which Flow-GRPO reaches it, read off the training
+curves. They are not ratios of the entries in @tbl-ch25-ram, which list
+each method's final reward at its final step. The
+explicit reference anchor also matters for image quality. On the OCR
+task, DiffusionNFT and AWM collapse in quality, with ImageReward scores
+of $-0.97$ and $-0.85$, while RAM matches or beats their OCR reward
+without that collapse [@lecture-slides-alignment, p. 117;
+@bergmeister2026ram, Sec. 6].
+
+### Beyond exact RSM: reward-based velocity matching
+
+DiffusionNFT, AWM and RAM were derived from contrastive learning, from
+an analysis of DDPO, and from optimal control. Reward-based velocity
+matching (RVM) [@choi2026rvm] shows that they are one loss:
+
+$$
+\mathcal L_{\mathrm{RVM}}(\theta)=\tfrac12\,
+\mathbb{E}_{\mathbf{x}_0\sim p^{\mathrm{old}}}\Big[
+r_{\mathrm{rvm}}\,\big\|v^{\theta}_t(\mathbf{x}_t)-v^{\mathrm{fwd}}_t\big\|^2
++\beta(r_{\mathrm{rvm}})\,\big\|v^{\theta}_t(\mathbf{x}_t)-v^{\mathrm{anc}}_t(\mathbf{x}_t)\big\|^2\Big].
+$$ {#eq-ch25-rvm}
+
+The first term is reward-weighted velocity matching. A positive weight
+pulls the velocity toward the sample, and a negative weight pushes it
+away. The second term regresses onto an anchor velocity, such as the
+frozen reference or an EMA of the model.
+
+**Theorem (gradient-level unification** [@choi2026rvm, Thm. 3.1]**).**
+With reward weights and anchors detached:
+
+* *RAM* has the same gradient as on-policy RVM with
+  $r_{\mathrm{rvm}}=r_{\mathrm{ram}}$, $v^{\mathrm{anc}}=v^{\mathrm{ref}}$
+  and $\beta\equiv1$. Indeed, the gradient of @eq-ch25-ram with respect
+  to $v^{\theta}$ is
+  $(v^{\theta}-v^{\mathrm{ref}})+r\,(v^{\theta}-v^{\mathrm{fwd}})$.
+* *DiffusionNFT* equals RVM up to a constant, with the EMA anchor,
+  $r_{\mathrm{rvm}}=2r_{\mathrm{nft}}-1=c$ and $\beta(r)=\bar\beta-r$.
+  To see it, divide the two-regression form of DiffusionNFT by $2\beta$:
+  $\frac{c}{2}\|v^{\theta}-v^{\mathrm{fwd}}\|^2+\frac{\beta-c}{2}\|v^{\theta}-v^{\theta^\dagger}\|^2$.
+  This is @eq-ch25-rvm with $r_{\mathrm{rvm}}=c$ and $\beta(r)=\beta-r$.
+* *AWM* has the same gradient as on-policy RVM with the advantage as the
+  weight, $v^{\mathrm{anc}}=v^{\mathrm{ref}}$ and a constant $\beta$,
+  which is @eq-ch25-awm.
+
+This family sits next to RSM [@lecture-slides-alignment, p. 118].
+Written in velocities with @eq-ch25-score-velocity, the general RSM loss
+and the general reward-weighted regression loss are
+
+$$
+\begin{aligned}
+\mathcal L^{\mathrm{general}}_{\mathrm{RSM}}(\theta)&=\mathbb{E}\Big[c_1(t_i)\,\underbrace{\big\|v^{\theta}_{t_i}-v^{\star}_{t_i}\big\|^2}_{\text{guidance}}
++c_2(r(\mathbf{x}_0),t_i)\,\underbrace{\big\|v^{\theta}_{t_i}-v^{\mathrm{anc}}_{t_i}\big\|^2}_{\text{regularization}}\Big],
+&& v^{\star}_{t_i}\equiv v^{\mathrm{ref}}_{t_i}-\gamma(t_i)\,\widehat\Psi_{t_i},\\
+\mathcal L^{\mathrm{general}}_{\mathrm{RWR}}(\theta)&=\mathbb{E}\Big[r(\mathbf{x}_0)\,\underbrace{\big\|v^{\theta}_{t_i}-v^{\mathrm{fwd}}_{t_i}\big\|^2}_{\text{RWR}}
++c_3(r(\mathbf{x}_0),t_i)\,\underbrace{\big\|v^{\theta}_{t_i}-v^{\mathrm{anc}}_{t_i}\big\|^2}_{\text{regularization}}\Big],
+&& v^{\mathrm{fwd}}_{t_i}\equiv\boldsymbol\epsilon-\mathbf{x}_0 .
+\end{aligned}
+$$ {#eq-ch25-general}
+
+In the first line the factor $\delta(t)$ that converts scores to
+velocities is absorbed into $\gamma$. The two lines differ in *where the
+reward enters*. In RSM, the reward builds an additive guidance term
+$\widehat\Psi$ on top of the reference. In RWR, it multiplies the
+pretraining target. The two views meet in the fixed points:
+@eq-ch25-nft-fixed and @eq-ch25-ram-fixed express the update as a
+reward-velocity covariance, which is a zeroth-order estimate of value
+guidance of the kind studied in @sec-ch25-estimator. RSM accordingly
+reads DiffusionNFT as reward-weighted regression closely connected to
+Soft RL [@lee2026rsm, Sec. 6 and App. H.2]. In short, *DiffusionNFT, AWM, RAM and RVM are closely related*.
+
+### At a glance
+
+| Method | Weight on regression | Regression target | Anchor | Needs $\nabla r$? |
+|:---|:---|:---|:---|:---:|
+| RWR / AWR | $e^{r/\alpha}\ge0$ (or $e^{A/\beta}$) | $\boldsymbol\epsilon-\mathbf{x}_0$ | none | no |
+| DiffusionNFT | $r\in[0,1]$, via $v^{+}$ and $v^{-}$ | $\boldsymbol\epsilon-\mathbf{x}_0$ | old policy (EMA) | no |
+| AWM | advantage $\widehat A$ (signed) | $\boldsymbol\epsilon-\mathbf{x}_0$ | reference (KL) | no |
+| RAM | $r$ inside the target | $v^{\mathrm{ref}}+r\,((\boldsymbol\epsilon-\mathbf{x}_0)-v^{\theta})$ | reference | no |
+| RSM | value guidance $\widehat\Psi$ (order 0 or 1) | $s^{\mathrm{ref}}+\gamma\widehat\Psi$ | reference and old ($C_2$) | either |
+
+: Regression-based alignment at a glance [@lecture-slides-alignment, p. 119]. {#tbl-ch25-glance}
+
+Every row of @tbl-ch25-glance minimizes the same kind of objective,
+
+$$
+\min_\theta\ \mathbb{E}\Big[\mathrm{weight}\cdot\big\|v^{\theta}-\mathrm{target}\big\|^2
++\mathrm{anchor}\cdot\big\|v^{\theta}-v^{\mathrm{anc}}\big\|^2\Big].
+$$
+
+They aim at the same tilted target $p^{\star}$ with the same $L_2$
+regression that pretrained the model. They differ only in the weight,
+the target and the anchor, and these choices set how closely each fixed
+point matches $p^{\star}$. RAM's fixed point is exact for a Gaussian
+reference with a linear reward and agrees with $v^{\star}$ to first order
+in the reward in general (@sec-ch25-ram, @sec-ch25-worked). This closes the arc of the lecture. Policy
+gradients for diffusion models first became stable when PCPO revealed an
+$L_2$ loss inside them. RSM then showed that one such loss covers most
+existing methods. The regression methods finally drop the policy-gradient
+scaffolding altogether and train alignment the way the model was
+pretrained.
+
+## Worked example: a Gaussian with a linear reward {#sec-ch25-worked}
+
+Every object of this chapter can be computed by hand in one case. Take a
+one-dimensional reference $p^{\mathrm{ref}}=\mathcal N(\mu_0,\tau^2)$, the
+rectified-flow path @eq-ch25-path, and a linear reward $r(x)=a\,x$. Write
+$\beta=a/\alpha$ for the reward per unit temperature, and
+
+$$
+b=\beta\tau^2,
+\qquad
+S_t=(1-t)^2\tau^2+t^2 .
+$$
+
+Here $S_t$ is the variance of the reference marginal
+$p^{\mathrm{ref}}_t=\mathcal N((1-t)\mu_0,\,S_t)$.
+
+**Step 1: the tilted target.** By @eq-ch25-tilted,
+$p^{\star}(x)\propto\exp\{-(x-\mu_0)^2/(2\tau^2)+\beta x\}$. Completing the
+square gives
+
+$$
+p^{\star}=\mathcal N\big(\mu_0+b,\ \tau^2\big).
+$$
+
+The tilt shifts the mean by $b=\beta\tau^2$ and keeps the variance. A
+sharper reward (larger $a$) or a weaker KL (smaller $\alpha$) shifts it
+further, and a wider reference shifts it further too: the reward can only
+move mass that the reference already has. The expected reward rises by
+$ab$ and the KL cost is $b^2/(2\tau^2)$. Their difference
+$ab-\alpha b^2/(2\tau^2)$, over all shifted copies of the reference, is
+maximized exactly at $b=\beta\tau^2$. This is a small check of the Gibbs
+principle @eq-ch25-gibbs.
+
+**Step 2: the value and the optimal score.** Under the reference, the
+clean sample given $x_t=x$ is Gaussian with
+
+$$
+\mathbb{E}[x_0\mid x_t=x]=\mu_0+\frac{(1-t)\tau^2}{S_t}\big(x-(1-t)\mu_0\big),
+\qquad
+\mathrm{Var}(x_0\mid x_t)=\frac{\tau^2t^2}{S_t}.
+$$
+
+The soft value @eq-ch25-value is the cumulant generating function of a
+Gaussian,
+$V_t(x)=a\,\mathbb{E}[x_0\mid x_t=x]+\frac{a^2}{2\alpha}\mathrm{Var}(x_0\mid x_t)$.
+Its gradient is a constant, so the optimal value guidance of
+@eq-ch25-psistar is
+
+$$
+\Psi^{\star}_t=\frac1\alpha\nabla V_t=\frac{\beta(1-t)\tau^2}{S_t}.
+$$ {#eq-ch25-worked-psi}
+
+As a check, the tilted marginal is
+$p^{\star}_t=\mathcal N((1-t)(\mu_0+b),\,S_t)$, and its score minus the
+reference score is $(1-t)b/S_t$, which equals @eq-ch25-worked-psi. The
+guidance equals $\beta$ at $t=0$, where it is the reward gradient
+itself. It vanishes at $t=1$, where the noise carries no information
+about the sample (@fig-ch25-worked, right).
+
+**Step 3: the RSM target and its estimators.** The ideal RSM regression
+@eq-ch25-ideal regresses $s^{\theta}_t$ onto
+$s^{\mathrm{ref}}_t+\Psi^{\star}_t$. That is exactly the score of
+$p^{\star}_t$, so the population minimizer is the tilted model. In this
+example the first-order Tweedie estimator of @sec-ch25-estimator is
+also exact. Tweedie's estimate $\widehat x_{0\mid t}$ is linear in $x$
+with slope $(1-t)\tau^2/S_t$, so
+
+$$
+\frac1\alpha\nabla_x r\big(\widehat x_{0\mid t}(x)\big)=\beta\,\frac{(1-t)\tau^2}{S_t}=\Psi^{\star}_t .
+$$
+
+The bias of the Tweedie estimator at low SNR, which drove the knob-1
+analysis, comes entirely from a nonlinear reward. With a linear reward
+there is no bias left to see. A zeroth-order estimator is also unbiased
+here, but pays with variance that grows as $t\to0$, as in
+@eq-ch25-zo-var.
+
+**Step 4: the velocities.** By @eq-ch25-score-velocity the velocity is
+$v_t(x)=(x-\mathbb{E}[x_0\mid x_t=x])/t$. The posterior means under
+$p^{\star}$ and $p^{\mathrm{ref}}$ differ by $b\,t^2/S_t$, so
+
+$$
+v^{\star}_t(x)-v^{\mathrm{ref}}_t(x)=-\frac{b\,t}{S_t},
+$$ {#eq-ch25-worked-v}
+
+again independent of $x$. Multiplying by $-\delta(t)=-(1-t)/t$ recovers
+the score correction of Step 2, as @eq-ch25-delta says it must.
+
+**Step 5: the RAM fixed point.** RAM's fixed point @eq-ch25-ram-fixed
+needs the conditional covariance of the reward and the forward velocity.
+With $\boldsymbol\epsilon=(x-(1-t)x_0)/t$, the forward velocity is
+$\boldsymbol\epsilon-x_0=(x-x_0)/t$. Given $x_t=x$, it is an affine
+function of $x_0$ with slope $-1/t$. With the reward $r/\alpha=\beta x_0$
+(RAM absorbs the temperature into the reward),
+
+$$
+\mathrm{Cov}\Big(\beta x_0,\ \frac{x-x_0}{t}\ \Big|\ x_t=x\Big)
+=-\frac{\beta}{t}\,\mathrm{Var}(x_0\mid x_t)
+=-\frac{\beta\tau^2t}{S_t}
+=-\frac{b\,t}{S_t}.
+$$
+
+This is exactly @eq-ch25-worked-v. RAM's self-consistency condition
+therefore has the optimal velocity as its fixed point, as stated in @sec-ch25-regression
+for a Gaussian reference with a linear reward. The example also
+shows *why* it is exact. The posterior variance $\tau^2t^2/S_t$ does not
+depend on the mean of the endpoint distribution. Every model along the
+tilting path $p^{\lambda}_0=\mathcal N(\mu_0+\lambda b,\tau^2)$ has the same
+covariance, so the integrand of @eq-ch25-ram-path is constant in
+$\lambda$, and evaluating it once at $\lambda=1$ loses nothing. For a
+nonlinear reward, the tilted endpoints change shape along the path, the
+covariance changes with $\lambda$, and RAM's one-point rule matches the
+optimum to first order in the reward.
+
+![The worked example with $\mu_0=0$, $\tau=1$ and $\beta=1$. Left: reference (blue) and tilted (red) marginals at $t=0$ (solid) and $t=0.6$ (dashed). The tilt shifts the mean by $(1-t)b$ and leaves the variance unchanged. Right: the optimal value guidance $\Psi^{\star}_t$ of @eq-ch25-worked-psi (green) and the velocity correction of @eq-ch25-worked-v (purple). Black dots are a Monte Carlo estimate of the right side of RAM's fixed-point equation, the conditional reward-velocity covariance under $p^{\star}$ at $x_t=0.5$, and they fall on the exact curve. Own plot; script `code/ch25/fig_worked_gaussian.py`.](figures/lec24/Shayan11780-worked-gaussian.png){#fig-ch25-worked width=100%}
+
+**Step 6: why the anchor matters.** The same computation shows what an
+old-policy anchor does. For this idealized calculation, replace
+DiffusionNFT's clipped advantage by the *unclipped linear advantage*
+$c=k\,(x_0-\bar x_0)$, with $\bar x_0$ the group mean. The two agree
+wherever $|k(x_0-\bar x_0)|\le1$, so clipping is inactive. A Gaussian
+$x_0$ leaves that region with nonzero probability, so the result
+describes the bulk of the distribution, not its tails. With this
+advantage, @eq-ch25-nft-fixed
+gives a correction of $-(k\tau^2/\beta_{\mathrm{NFT}})\,t/S_t$ relative to
+the *old* model. By @eq-ch25-worked-v, this shifts the endpoint mean by
+$k\tau^2/\beta_{\mathrm{NFT}}$, and it does so in every round, whatever
+the current mean is. With advantages normalized per group, $k$ does not
+shrink as the model improves. Here, for $a>0$, the reward differences
+are $a(x_0-\bar x_0)$ and the group standard deviation is about $a\tau$,
+since each correction only shifts the mean and the model keeps variance
+$\tau^2$. So $k\approx1/\tau$, whatever the current mean and the slope $a$. An old-policy anchor therefore controls
+the step size, not the destination. RAM anchors to the reference, and
+its fixed point stops at $p^{\star}$. This is the idealized version of
+the drift that the explicit reference anchor prevents in @tbl-ch25-ram.
+
+## Summary {#sec-ch25-summary}
+
+The lecture's thesis is that alignment works best when it looks like
+pretraining. The target is fixed from the start: the tilted distribution
+$p^{\star}\propto p^{\mathrm{ref}}e^{r/\alpha}$, whose path-space version
+changes only the endpoint and whose score is the reference score plus
+value guidance $\nabla V_t/\alpha$. What differs between methods is how
+they regress onto it.
+
+| Idea | What it says | Where |
+|:-------|:-----------------------------------|:--------|
+| Tilted target | KL-regularized reward maximization has the closed-form solution $p^{\star}\propto p^{\mathrm{ref}}e^{r/\alpha}$, and the path tilt leaves the noising law unchanged | @sec-ch25-tilted |
+| PCPO | PPO-Clip is a hinge loss. A log-hinge with proportional credit assignment stabilizes training, and turns out to be an $L_2$ loss | @sec-ch25-pcpo |
+| RSM | Policy gradients, reward backpropagation, optimal control and GFlowNet methods all regress $s^{\theta}$ onto $s^{\mathrm{ref}}+\gamma\widehat\Psi$, with an optional trust region | @sec-ch25-rsm |
+| Knob 1 | The value-guidance estimator trades bias, variance and compute through order, depth and branching | @sec-ch25-estimator |
+| Knob 2 | The guidance strength $h(t)$ shows that each family suppresses the timesteps where its estimator is worst | @sec-ch25-strength |
+| Knob 3 | Clipping switches updates off, and a timestep-fair clip test is needed for one threshold to fit all steps | @sec-ch25-regularization |
+| Case study | Put the branching budget where the reward is decided and match $h(t)$ to it: GenEval 0.97 at about 5x lower cost | @sec-ch25-case-study |
+| Regression methods | DiffusionNFT, AWM and RAM noise a clean on-policy sample as in pretraining and regress, without likelihoods or reward gradients. RVM unifies them | @sec-ch25-regression |
+
+: The chapter in one table. {#tbl-ch25-summary}
+
+Three facts carry most of the weight. First, once the loss is written as
+an $L_2$ regression, a method is described by its weight, its target and
+its anchor, and many apparently different methods coincide. Second, the
+estimator of the guidance, not the loss, is where bias and variance
+live, so effort is best spent where the reward is decided. Third,
+noising a clean sample analytically is valid after fine-tuning as well
+as before it. This is what lets the regression methods drop SDE rollouts
+and run tens of times faster than Flow-GRPO.
+
+## Connections and further reading {#sec-ch25-connections}
+
+**Within the course.** The previous two chapters supply the policy view
+that this one reworks. Chapter 23 reviews RLHF, DPO, DDPO and GRPO, and
+Chapter 24 adapts them to diffusion and flow models with Diffusion-DPO
+[@wallace2024diffusion], DDPO [@black2024training], DanceGRPO
+[@xue2025dancegrpo] and Flow-GRPO [@liu2026flow]. Adjoint Matching
+[@domingoenrich2025adjoint], covered at the end of the previous lecture,
+is the starting point of RAM. Value guidance is
+classifier guidance with the value in place of a classifier, and its
+first-order estimator is the Tweedie-based gradient used for posterior
+sampling in Chapter 10 [@efron2011]. Flow matching and rectified flow,
+whose regression loss every method in @sec-ch25-regression reuses, are
+in Chapter 14 [@lipman2023fm].
+
+**Sources.** The tilted distribution, Soft RL and the view of RWR as an
+approximate reward-weighted MLE follow the tutorial of
+@uehara2024understanding. The hinge view of PPO-Clip is @huang2024ppoclip,
+and PCPO is @lee2026pcpo. The RSM framework, its three knobs and the
+GenEval redesign are @lee2026rsm; the methods in its table include
+DRaFT [@clark2024draft], ReFL [@xu2023imagereward], SQDF
+[@kang2026sqdf], VGG-Flow [@liu2025vggflow], Residual $\nabla$-DB
+[@liu2025nabladb], DAG [@zhang2024dag], TempFlow-GRPO
+[@he2025tempflowgrpo], BranchGRPO [@li2026branchgrpo] and GRPO-Guard
+[@wang2025grpoguard]. The regression methods are DiffusionNFT
+[@zheng2026diffusionnft], AWM [@xue2026awm], RAM [@bergmeister2026ram]
+and RVM [@choi2026rvm], with advantage-weighted regression
+[@peng2019awr] as their ancestor in robotics.
+
+---
+
+*Based on the scribe note of Shayan Baghaei Nezhad, with the materials from GeonyoungLee. Edited by Jong Chul Ye.*

@@ -2,33 +2,6 @@
 title: "Conditional Diffusion Models"
 ---
 
-<!--
-Lecture 08, slides 55-72 of `Part-4-Diffusion-Model-Theory.pptx`. Slides
-43-54 were lectured again at the start of this class but are chapter 8,
-*Why Diffusion Models*, which this one assumes rather than repeats.
-
-Base note: Myungjo Kwak. Merged in: the three-way comparison
-that closes the unconditional part (slide 56), which no note carried; the
-figures from Doyoung Jung's note, whose fifteen are the only complete set
-and are already PNG. Declined: the inverse-problems material of slides 73
-onwards, which is lecture 09 and is now chapter 10, *Conditional Diffusion
-Models for Inverse Problems*; @sec-guidance points forward to it.
-
-On 2026-10-26 the instructor asked that no passage describe a slide the
-reader cannot see. The figures named `slideNN-*.png` were therefore taken
-out of `Part-4-Diffusion-Model-Theory.pptx` itself: slides 56, 58, 64, 66,
-70 and 71, each rebuilt from the slide's own pictures, shapes and labels.
-Slide 62, which writes the loss with a cat image in place of $x_0$, was
-among them until the instructor removed it on 2026-10-26: @eq-text-loss
-below says the same thing in symbols. Slide numbers that remain in the text are provenance for a passage
-that reproduces the slide's content in full, not a pointer to a picture.
-
-One submitted note states the ILVR filter the other way round --- "stronger
-low-pass filtering gives the model more freedom". The direction here is the
-base note's and is the one the results figure shows. The slide gives ILVR as ICLR 2021; it is ICCV 2021, and the
-bibliography says so.
--->
-
 ## Overview
 
 Every diffusion model so far in this book samples $p(x)$. This chapter asks

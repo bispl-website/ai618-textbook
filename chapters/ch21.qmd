@@ -2,25 +2,6 @@
 title: "Diffusion Duality and Scaling Up"
 ---
 
-
-<!--
-Lecture 20 of AI618 (2026-11-26), taught from `Part 7 - Discrete
-Diffusion_v10.pptx` slides 72-124.
-
-Built on the scribe note of Geonwoo Kim, with the materials from Junyeong
-Song.
-
-Not in any scribe note, and written for this chapter:
-* UPO — unmasking-order policy (slides 106-108)
-* OeMDM and LoMDM — learning the generation order (slides 109-110)
-* Locality bias and bell-shaped time sampling (slide 111)
-
-Written at stage 5 on 2026-12-14 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
 ## Overview {#sec-lec20-overview}
 
 A text diffusion model can propose many tokens at once. Its runtime still depends on how many times it has to call the denoiser, and its quality depends on which mistakes it can revisit. This lecture starts from discrete predictors and correctors, then derives the connection between Gaussian diffusion and uniform-state discrete diffusion used by Duo. The connection transfers a noise schedule, supplies soft training inputs, and gives nearby states along a shared trajectory for few-step distillation.

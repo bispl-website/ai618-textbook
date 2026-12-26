@@ -2,24 +2,6 @@
 title: "Consistency Models, Flow Maps, Representations, and Drifting"
 ---
 
-
-<!--
-Lecture 16 of AI618 (2026-11-12), taught from `Part 6 - Distillation_v2.pptx`
-slides 52-85.
-
-Built on the scribe note of Wook Jung, with the materials from Seonho Yoo,
-Jaehwi Song.
-
-Not in any scribe note, and written for this chapter:
-* MeanFlow beside Align Your Flow (slides 57-58)
-
-Written at stage 5 on 2026-11-27 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
-
 ## Overview
 
 Diffusion and flow models describe a continuous transformation of a simple distribution into data. Their sampling cost comes from repeatedly evaluating a learned vector field. The second half of Part 6 asks whether we can learn the transformation over a whole interval instead. A consistency model predicts a common endpoint, a consistency trajectory model predicts an arbitrary destination, and MeanFlow predicts the average velocity needed to reach that destination. Flow map matching places these ideas inside a common differential framework.

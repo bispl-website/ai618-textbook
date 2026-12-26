@@ -2,34 +2,6 @@
 title: "Flow Map Distillation"
 ---
 
-
-<!--
-Lecture 15 of AI618 (2026-11-10), taught from `Part-6-Distillation_v2.pptx`
-slides 1-51.
-
-Built on the scribe note of Eunho Chung, with the materials from Gyubin Lee.
-
-Not in any scribe note, and written for this chapter:
-* Progressive distillation (Salimans & Ho, ICLR 2022, slides 6-8)
-* Generative learning trilemma and denoising diffusion GAN (Xiao, Kreis &
-  Vahdat, ICLR 2022, slide 9)
-* The four-family taxonomy of approaches (slide 3)
-* Timeline of flow maps (slide 5)
-
-From lecture-chapters.yml, which is where the mapping and its reasons are
-kept:
-Distillation and flow maps. This chapter also absorbs the "Early few-step
-methods" section of chapter 15 (lecture 14's last nine slides) when it is
-written -- see the entry for lecture 14. The stub title is provisional until
-the deck is in hand; the syllabus called the lecture "Rectified Flow", which
-chapter 15 has already covered.
-
-Written at stage 5 on 2026-11-26 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
 ## Overview
 
 Diffusion and flow models generate a sample by integrating an ordinary

@@ -2,43 +2,6 @@
 title: "ReFlow and Flow Models at Scale"
 ---
 
-
-<!--
-Lecture 14 of AI618 (2026-11-05), taught from `Part-5-Flow-Models_v2.pptx`
-slides 25-44 and `Part-6-Distillation_v2.pptx` pages 1-9.
-
-Built on the scribe note of Yoojin Oh, with the timeline, the runnable
-one-dimensional check and the figure-licensing note taken from Yoonjae Jung's,
-and the generative learning trilemma written for this chapter because no note
-stated it.
-
-The "Early few-step methods" section (@sec-early-fewstep, Part 6 slides 1-9)
-is lodged here, not settled here. The instructor decided on 2026-11-21 that
-this material joins lecture 15's fuller treatment of distillation and flow maps
-in chapter 16, and that it stays here only until that chapter is written, so
-that the published book does not lose the opening of Part 6 in the meantime.
-Its labels were stripped of the `rf-` prefix on that date (sec-early-fewstep,
-eq-pd-ddim-step) so that the move is a cut and paste rather than a rename pass.
-When it moves: the three pointers at it from this chapter -- the overview list,
-the last line of @sec-reflow-tradeoffs and item 5 of the summary -- become
-forward references to chapter 16; tbl-timeline goes with it, being Part 6's own
-roadmap; and the figures stay under figures/lec14/, because that is the lecture
-they came from. The chapter's title dropped "and Early Few-Step Methods" on the
-same date for the same reason.
-
-Two things an editor should not undo:
-
-* The endpoint convention is x_0 = data, x_1 = noise, which is the deck's from
-  Part II on. Chapter 14 documents the reversal at the Part I/II boundary and
-  this chapter continues the later half; the recap section says so explicitly.
-* Slides 39 and 40 of deck 5 write the score coefficient as a'b - b^2 a'/a.
-  Slide 37 derives b'b - b^2 a'/a, and Bayes' rule cannot change the
-  coefficient in front of the score, so slide 37 is right. The remark in
-  @sec-flowdps-posterior records this deliberately; every note of this lecture
-  found it independently.
--->
-
-
 ## Overview {#sec-rf-overview}
 
 The previous lecture built flow models: a velocity field, learned by plain regression, transports noise to data along an ordinary differential equation (ODE). Training is cheap, but sampling is not: every sample is an ODE solve, and curved trajectories need many small steps, each a network evaluation. This chapter asks what decides the curvature, and answers that it is the pairing of noise with data, the *coupling*, rather than the interpolation path [@liu2023rf; @lipman2023fm]. It covers slides 25--44 of Part 5, Flow Models [@lecture-slides-flow], and slides 1--9 of Part 6, Diffusion/Flow Model Distillation [@lecture-slides-distillation], after a recap of 1-rectified flow (slides 18--23). The chapter has three parts.

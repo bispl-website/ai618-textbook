@@ -43,8 +43,8 @@ says what to pass.
 Usage:
     python scripts/chapter_fix.py --lecture 14
     python scripts/chapter_fix.py --lecture 14 --prefix reflow --apply
-    python scripts/chapter_fix.py --lecture 14 --base yeonwoo378 \\
-           --materials tejava317,finallyupper --apply
+    python scripts/chapter_fix.py --lecture 14 --base alice \\
+           --materials bob,carol --apply
 """
 
 from __future__ import annotations
@@ -105,7 +105,7 @@ def roster_credits(scribe_repo: Path) -> dict[str, str]:
     """GitHub login, lower-cased -> the spelling the book credits that person by.
 
     GitHub logins ignore case, and the roster does not always use the case the
-    note does: lec21's roster had HEMMO0208 and the note hemmo0208, and the
+    note does: lec21's roster had one login and the note another, and the
     chapter step stopped on "not in the roster" (2026-12-18)."""
     import yaml
     path = scribe_repo / "roster.yml"

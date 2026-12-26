@@ -2,27 +2,6 @@
 title: "Score-SDE Formulation"
 ---
 
-
-<!-- Where DDIM goes, decided 2026-10-16 by the instructor.
-
-     Lecture 07 opens with the DDIM construction, slides 17-25, so its scribe
-     notes will carry it. The book does not follow that boundary. DDIM is
-     defined entirely in DDPM's terms -- same noisy marginals, same network,
-     same loss -- so the construction lives next to DDPM in chapter 6
-     (@sec-ddim), and the DDIM material in the lecture 07 notes is merged
-     there, not here. Chapter 6 therefore draws on two lectures' notes, and its
-     credit line should name the lecture 07 scribes whose material is used.
-
-     What belongs here is the part that only makes sense once the SDE exists:
-     slide 36's statement that SMLD, DDPM and DDIM are special cases of one
-     SDE, and the reading of the deterministic sampler as a discretisation of
-     the probability-flow ODE. Open with a one-line recall and a cross
-     reference to @sec-ddim rather than restating the family.
-
-     Chapter 6 keeps the title "Denoising Diffusion Probabilistic Models" even
-     though DDIM is half of it. -->
-
-
 ## Overview
 
 The lecture opens by completing the discrete picture with DDIM [@ddim], which keeps DDPM's marginals $q(x_t\mid x_0)$ while dropping the Markov property of the forward process, so one trained network can be sampled in many ways --- from a deterministic sampler ($\eta=0$) to DDPM itself ($\eta=1$). That construction is built in @sec-ddim, next to DDPM, and @sec-recall recalls the three facts from it that this chapter uses.

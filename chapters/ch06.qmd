@@ -2,31 +2,6 @@
 title: "DDPM & DDIM"
 ---
 
-<!-- DDIM material merged from the lecture 07 notes, 2026-10-25.
-
-     The lecture 07 scribes write DDIM at the start of their notes (slides
-     17-25), which this chapter already covered. Four notes were read against
-     @sec-ddim and the parts that were not here were merged in:
-
-       - the callout on how slides 19-23 and 24 print two coefficients
-         (deb-kit2 and HaJunHyun both flagged the first);
-       - @sec-eta-range: the range of eta above 1, the all-fresh-noise step at
-         the top of it and why it is not DDPM (HaJunHyun, euijinshin), the
-         covariance the samplers discard (HaJunHyun) and the fact that the
-         noise budget is a heuristic (Jahyeok-Koo);
-       - the last two rows of @tbl-mixture, run here on this chapter's own
-         example rather than quoted from the notes;
-       - @fig-denoise-renoise, the slide 24 geometry, which the text described
-         but did not show.
-
-     Declined: the lecture 07 graphical-model figure, which duplicates
-     @fig-ddim-graph, and its eta-family figure, which is drawn on a different
-     two-mode example -- the book's figures are generated from the data
-     functions printed in @sec-experiments, and the plotting scripts
-     themselves are in neither repository, so a panel cannot be added to
-     @fig-ddpm-vs-ddim without redrawing it. Everything else in those notes
-     was already here, usually in more detail. -->
-
 ## Overview
 
 A diffusion model splits the hard problem of sampling from a complex data distribution into two parts: an easy forward process that adds a little Gaussian noise many times, and a learned reverse process that undoes it. The forward process is fixed. It gradually erases the structure of the data until the state is close to a standard Gaussian. The reverse process starts from noise and is trained, as a neural network, to remove a little noise at every step [@ho2020].

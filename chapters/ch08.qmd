@@ -2,30 +2,6 @@
 title: "Why Diffusion Models"
 ---
 
-<!--
-Not a lecture chapter. Lectures 07 and 08 both ran through this material --
-slides 39-55 of `Part-4-Diffusion-Model-Theory.pptx` -- and the instructor
-decided on 2026-10-25 to lift it out of chapter 7 and keep it as a chapter of
-its own, merged from both lectures' scribe notes, so that chapter 7 is the
-score-SDE formulation and chapter 9 is conditional diffusion.
-
-It takes the chapter number that the Latent Diffusion stub held, which the
-instructor removed on the same day: latent diffusion is covered in chapter 9
-as the way a text condition enters. Chapter N therefore no longer means
-lecture N from here on.
-
-On 2026-10-26 the instructor asked that no passage describe a slide the
-reader cannot see. The figures named `slideNN-*.png` were therefore taken
-out of `Part-4-Diffusion-Model-Theory.pptx` itself: slides 39, 40, 42, 43,
-44, 46, 47 and 49, each rebuilt from the slide's own pictures, shapes and
-labels. Slide 41, the DiffusionCLIP inversion results, is built by animation
-and its shapes overlay several states at once, so it cannot be reproduced
-from the file; that passage now cites the paper instead. The slide numbers
-that remain -- 45, 50, 51, 52, 53 -- are provenance for passages that
-reproduce the slide in full or correct it, not pointers to a picture.
--->
-
-
 ## Limitations of GANs
 
 @fig-gan-geometry is the lecture's geometric picture of a GAN [@gdl]. A latent distribution $\nu$ on a latent space $\mathcal{Y}$ is pushed by the generator $G_\theta$ into the data space $\mathcal{X}$, and $\theta$ is chosen to bring the result close to the data distribution $\mu$,

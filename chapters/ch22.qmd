@@ -3,30 +3,6 @@ title: "Stochastic Optimal Control, Pontryagin's Principle and the HJB Equation"
 ---
 
 
-<!--
-Lecture 21 of AI618 (2026-12-01), taught from `Part 10 - Alignment of
-Diffusion and Flow Models_v7.pptx` slides 1-30.
-
-Built on the scribe note of hemmo0208, with the materials from Seungku Kim,
-Jongbok Lee.
-
-Written at stage 5 on 2026-12-18 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
-<!--
-Lecture 21 of AI618 (2026-12-01), taught from
-"Part 10 - Alignment of Diffusion and Flow Models.pdf", physical PDF pages 1-30.
-Written from the recording transcript and the deck.
-Page 4 (section title) was only flicked past; page 31 ("Quick Sum-up") was not
-shown; pages 32 onward (RL basics) belong to the next lecture.
-The lecture ended in the middle of the HJB derivation (pages 27-28); the
-deterministic and stochastic HJB derivations, the verification argument, the
-LQ certainty-equivalence proof and the Doob h-transform / Gaussian example are
-completed here beyond what was said in class, and are labeled as such.
--->
 
 ## Overview {#sec-l21-overview}
 

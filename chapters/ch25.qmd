@@ -3,28 +3,6 @@ title: "DiffusionNFT, Reward Score Matching and Reinforce Adjoint Matching"
 ---
 
 
-<!--
-Lecture 24 of AI618 (2026-12-10), taught from `Part 10 - Alignment of
-Diffusion and Flow Models_v7.pptx` slides 72-119.
-
-Built on the scribe note of Shayan Baghaei Nezhad, with the materials from
-GeonyoungLee.
-
-Written at stage 5 on 2026-12-23 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
-
-<!--
-Lecture 24 of AI618 (2026-12-10), taught from `Lecture Note 9 (Revised4nd).pdf`
-(Part 10 - Alignment of Diffusion and Flow Models) pages 72-119. Page 73
-(final-project logistics) is not covered.
-
-lecture presents; each is cited where it is used.
--->
-
 
 ## Overview {#sec-ch25-overview}
 

@@ -2,20 +2,6 @@
 title: "Continuous-Time Discrete Diffusion, Score Entropy, and Masked Diffusion"
 ---
 
-
-<!--
-Lecture 18 of AI618 (2026-11-19), taught from `Part 7 - Discrete
-Diffusion_v10.pptx` slides 21-44.
-
-Built on the scribe note of Dongha Lim, with the materials from Hyeongjun Yun,
-Juhyeong Kim.
-
-Written at stage 5 on 2026-12-12 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
 ## Overview {#sec-dlm-overview}
 
 Text is a sequence of tokens from a finite vocabulary. We cannot add a small Gaussian noise to a token, so the diffusion models of the earlier chapters do not apply directly. The previous part of the deck introduced D3PM [@austin2021], which replaces Gaussian noise by a Markov chain with a fixed number of steps $T$ on the vocabulary. This lecture covers Parts II and III of the discrete diffusion deck [@lecture-slides-discrete] and does two things.

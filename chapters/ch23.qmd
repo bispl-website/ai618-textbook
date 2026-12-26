@@ -2,20 +2,6 @@
 title: "Reinforcement Learning Basics: From the Bellman Equation to PPO and GRPO"
 ---
 
-
-<!--
-Lecture 22 of AI618 (2026-12-03), taught from `Part 10 - Alignment of
-Diffusion and Flow Models_v7.pptx` slides 32-52.
-
-Built on the scribe note of Chaebeen Bang, with the materials from Gyuseong
-Lee, Junhyeok Yang.
-
-Written at stage 5 on 2026-12-19 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
 ## Overview {#sec-ch23-overview}
 
 The previous lecture framed the alignment of a pretrained generative model

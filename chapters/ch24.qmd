@@ -2,19 +2,6 @@
 title: "Reward Fine-Tuning of Diffusion and Flow Models"
 ---
 
-
-<!--
-Lecture 23 of AI618 (2026-12-08), taught from `Part 10 - Alignment of
-Diffusion and Flow Models_v7.pptx` slides 53-71.
-
-Built on the scribe note of Chaehyun Kim, with the materials from TaeHoon Lee.
-
-Written at stage 5 on 2026-12-19 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
 ## Overview
 
 Text-to-image diffusion and flow models are pre-trained to match a data

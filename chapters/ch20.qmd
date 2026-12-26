@@ -2,20 +2,6 @@
 title: "Discrete Flow Matching: Probability Velocities, Kinetic-Optimal Paths, and CTMC Samplers"
 ---
 
-
-<!--
-Lecture 19 of AI618 (2026-11-24), taught from `Part 7 - Discrete
-Diffusion_v10.pptx` slides 46-72.
-
-Built on the scribe note of Youngmin Kim, with the materials from Wonjung Kim,
-Moongi Choi.
-
-Written at stage 5 on 2026-12-12 from the deck record, the merge worksheet and
-lecture-chapters.yml, replacing promote.py's DRAFT comment. A decision an
-editor made that is not in those three files is not in here either: add it.
--->
-
-
 ## Overview
 
 The previous lecture built discrete diffusion from the diffusion side
